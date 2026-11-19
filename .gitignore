@@ -18,7 +18,16 @@
 .dub
 docs.json
 __dummy.html
-docs/
 
 # Code coverage
 *.lst
+
+/build/
+__pycache__/
+*.pyc
+
+# Local publication helper, design reports and legacy generated font outputs.
+/push.sh
+/reports/
+/drivers/video/font.d
+/assets/fonts/sarasa-ascii.json
