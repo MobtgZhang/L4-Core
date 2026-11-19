@@ -1,0 +1,115 @@
+{
+  "x86_64": {
+    "efi_name": "BOOTX64.EFI",
+    "elf_machine": 62,
+    "pe_machine": 34404,
+    "relative_relocation": 8,
+    "kernel_base": "0x02000000",
+    "user_base": "0x40000000",
+    "compiler_flags": [
+      "-mattr=-sse,-sse2,-mmx"
+    ],
+    "assembler_flags": [],
+    "kernel_assembly": [
+      "entry.S",
+      "privilege.S",
+      "ap.S"
+    ],
+    "qemu_machine": "q35",
+    "qemu_extra": [
+      "-device",
+      "isa-debug-exit,iobase=0xf4,iosize=4",
+      "-vga",
+      "std"
+    ],
+    "firmware_code": "/usr/share/OVMF/OVMF_CODE_4M.fd",
+    "firmware_variables": "/usr/share/OVMF/OVMF_VARS_4M.fd"
+  },
+  "aarch64": {
+    "loader_sources": [
+      "arch/aarch64/uefi_video.d",
+      "arch/io.d",
+      "drivers/pci/device.d",
+      "drivers/video/vga.d"
+    ],
+    "efi_name": "BOOTAA64.EFI",
+    "elf_machine": 183,
+    "pe_machine": 43620,
+    "relative_relocation": 1027,
+    "kernel_base": "0x48000000",
+    "user_base": "0x100000000",
+    "compiler_flags": [],
+    "assembler_flags": [],
+    "kernel_assembly": [
+      "entry.S",
+      "privilege.S"
+    ],
+    "qemu_machine": "virt",
+    "qemu_extra": [
+      "-cpu",
+      "cortex-a72",
+      "-device",
+      "VGA"
+    ],
+    "firmware_code": "/usr/share/AAVMF/AAVMF_CODE.fd",
+    "firmware_variables": "/usr/share/AAVMF/AAVMF_VARS.fd"
+  },
+  "riscv64": {
+    "efi_name": "BOOTRISCV64.EFI",
+    "elf_machine": 243,
+    "pe_machine": 20580,
+    "relative_relocation": 3,
+    "kernel_base": "0x88000000",
+    "user_base": "0x40000000",
+    "compiler_flags": [
+      "-code-model=medium",
+      "-mattr=+m,+a,+f,+d,+c"
+    ],
+    "assembler_flags": [
+      "-march=rv64imafdc",
+      "-mabi=lp64d"
+    ],
+    "kernel_assembly": [
+      "entry.S",
+      "privilege.S"
+    ],
+    "qemu_machine": "virt",
+    "qemu_extra": [
+      "-bios",
+      "default",
+      "-device",
+      "VGA"
+    ],
+    "firmware_code": "/usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd",
+    "firmware_variables": "/usr/share/qemu-efi-riscv64/RISCV_VIRT_VARS.fd"
+  },
+  "loongarch64": {
+    "menu_input": "keyboard",
+    "loader_sources": ["arch/loongarch64/uefi_input.d"],
+    "efi_name": "BOOTLOONGARCH64.EFI",
+    "elf_machine": 258,
+    "pe_machine": 25188,
+    "relative_relocation": 3,
+    "kernel_base": "0x02000000",
+    "user_base": "0x40000000",
+    "compiler_flags": [
+      "-mattr=+d,-lsx,-lasx"
+    ],
+    "assembler_flags": [],
+    "kernel_assembly": [
+      "entry.S",
+      "privilege.S"
+    ],
+    "qemu_machine": "virt",
+    "qemu_extra": [
+      "-device",
+      "VGA",
+      "-device",
+      "qemu-xhci",
+      "-device",
+      "usb-kbd"
+    ],
+    "firmware_code": "/usr/share/qemu-efi-loongarch64/QEMU_EFI.fd",
+    "firmware_variables": "/usr/share/qemu-efi-loongarch64/QEMU_VARS.fd"
+  }
+}
