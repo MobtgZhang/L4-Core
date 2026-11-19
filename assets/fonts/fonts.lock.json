@@ -1,0 +1,74 @@
+{
+  "fonts": [
+    {
+      "family": "Sarasa Mono SC",
+      "version": "1.0.43",
+      "filename": "SarasaMonoSC-Regular.ttf",
+      "sha256": "f0db6e00d3f9ffc3643430483410fd463758d8da93204f1ed1d30278afc2db28",
+      "source": {
+        "cache": "SarasaMonoSC-TTF-1.0.43.7z",
+        "url": "https://github.com/be5invis/Sarasa-Gothic/releases/download/v1.0.43/SarasaMonoSC-TTF-1.0.43.7z",
+        "sha256": "54747ee26f0bc47dc85583df5f8877a4607467afd70630b80ab4505cccaa8e1d"
+      },
+      "license": {
+        "cache": "Sarasa-OFL.txt",
+        "url": "https://raw.githubusercontent.com/be5invis/Sarasa-Gothic/v1.0.43/LICENSE",
+        "sha256": "32c932e0dbae4f6e6386964bbc2d04178707665a05ca65cf636241af13d50a53"
+      },
+      "member": "SarasaMonoSC-Regular.ttf"
+    },
+    {
+      "family": "Iosevka Term",
+      "version": "34.9.1",
+      "filename": "IosevkaTerm-Regular.ttf",
+      "sha256": "430ad4f56c6cd82e4c954efb6dd4b3e2b4cc2b2b1bd4f8143f3d3800096f32b4",
+      "source": {
+        "cache": "PkgTTF-IosevkaTerm-34.9.1.zip",
+        "url": "https://github.com/be5invis/Iosevka/releases/download/v34.9.1/PkgTTF-IosevkaTerm-34.9.1.zip",
+        "sha256": "3bd57a66a7f1e429a131d3bc35f4d0f3a8eb722f2fe8f59f595e424bda9a33c9"
+      },
+      "license": {
+        "cache": "Iosevka-OFL.txt",
+        "url": "https://raw.githubusercontent.com/be5invis/Iosevka/v34.9.1/LICENSE.md",
+        "sha256": "4ba53c7c1cb39279aae5f8d7d22054c485c71169920e5a36ed098b115e2e3c5d"
+      },
+      "member": "IosevkaTerm-Regular.ttf"
+    },
+    {
+      "family": "IBM Plex Mono",
+      "version": "2.005",
+      "filename": "IBMPlexMono-Regular.ttf",
+      "sha256": "7c6fbddca4b700be918f5f6183d9bd4464fa427fe435f0b480d77fe2bb8c5a43",
+      "source": {
+        "cache": "IBMPlexMono-Regular.ttf",
+        "url": "https://api.github.com/repos/IBM/plex/git/blobs/4254c37f20ba57e829a3315fdc91cda4e63589f5",
+        "sha256": "7c6fbddca4b700be918f5f6183d9bd4464fa427fe435f0b480d77fe2bb8c5a43",
+        "encoding": "github-blob"
+      },
+      "license": {
+        "cache": "Plex-OFL.txt",
+        "url": "https://raw.githubusercontent.com/IBM/plex/%40ibm/plex-mono%401.1.0/LICENSE.txt",
+        "sha256": "7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da"
+      },
+      "release": "@ibm/plex-mono@1.1.0"
+    },
+    {
+      "family": "Recursive Mono Linear",
+      "version": "1.085",
+      "filename": "RecursiveMonoLnrSt-Regular.ttf",
+      "sha256": "c0f71b949136946bd0b103c79585be4e4005d19fb935e98c6183e5cb44a4f64b",
+      "source": {
+        "cache": "RecursiveMonoLnrSt-Regular.ttf",
+        "url": "https://api.github.com/repos/arrowtype/recursive/git/blobs/da9e4132414a6bbf7d5df8872e72ece372c22df5",
+        "sha256": "c0f71b949136946bd0b103c79585be4e4005d19fb935e98c6183e5cb44a4f64b",
+        "encoding": "github-blob"
+      },
+      "license": {
+        "cache": "Recursive-OFL.txt",
+        "url": "https://api.github.com/repos/arrowtype/recursive/git/blobs/d4361a99fe5b5091c2a7596ee55818da51373a3d",
+        "sha256": "f9f539cf7549bd417159dbdb9c400943a5b60a7366c2c6fbde9f095173d82479",
+        "encoding": "github-blob"
+      }
+    }
+  ]
+}
