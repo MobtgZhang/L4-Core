@@ -1,0 +1,315 @@
+module drivers.virtio.block;
+
+import abi.native;
+import arch.clock : readCounter, counterFrequency;
+import drivers.block.device;
+import drivers.pci.device;
+import drivers.virtio.queue : Descriptor, UsedElement;
+import kernel.memory.physical;
+import core.atomic : atomicFence, MemoryOrder;
+import core.volatile : volatileLoad, volatileStore;
+
+private struct RequestHeader
+{
+    uint type, reserved;
+    ulong sector;
+}
+
+/**
+ * Modern VirtIO PCI block driver for coherent, identity-addressed DMA.
+ *
+ * One request may be in flight. Queue 0 uses a header, one 512-byte data buffer
+ * and a status byte. PCI discovery/firmware BAR assignment happens before the
+ * kernel replaces firmware mappings. Interrupts are disabled for this polled
+ * bootstrap transport. Device-managed buffers remain reserved on an IO timeout.
+ */
+struct VirtioBlock
+{
+    private enum Register : uint
+    {
+        deviceFeatureSelect = 0,
+        deviceFeature = 4,
+        driverFeatureSelect = 8,
+        driverFeature = 12,
+        deviceStatus = 20,
+        configurationGeneration = 21,
+        queueSelect = 22,
+        queueSize = 24,
+        queueEnable = 28,
+        queueNotifyOffset = 30,
+        queueDescriptors = 32,
+        queueDriver = 40,
+        queueDevice = 48
+    }
+
+    private enum ubyte acknowledged = 1;
+    private enum ubyte driverPresent = 2;
+    private enum ubyte driverReady = 4;
+    private enum ubyte featuresAccepted = 8;
+    private enum uint readOnlyFeature = 1U << 5;
+    private enum uint queueLength = 8;
+
+    const(char)[] initializationPhase;
+    ubyte* common;
+    ushort* notify;
+    ulong configuration;
+    ulong capacity;
+    Descriptor* descriptors;
+    ushort* available;
+    ushort* used;
+    RequestHeader* request;
+    ubyte* data;
+    ubyte* status;
+    ushort submitted, consumed;
+    bool readOnly, failed;
+    uint lastDeviceLength;
+    ubyte lastDeviceStatus;
+
+    private T load(T)(uint offset) @nogc nothrow
+    {
+        return volatileLoad(cast(T*)(common + offset));
+    }
+
+    private void store(T)(uint offset, T value) @nogc nothrow
+    {
+        volatileStore(cast(T*)(common + offset), value);
+    }
+
+    Result initialize(ref PhysicalAllocator allocator, uint ordinal = 1) @nogc nothrow
+    {
+        // Reinitialization would discard buffers still reachable by DMA.
+        if (common !is null)
+            return Result.busy;
+        this = VirtioBlock.init;
+        initializationPhase = "PCI discovery";
+        PciDevice device;
+        auto result = findVirtioBlock(ordinal, device);
+        if (result != Result.ok)
+            return result;
+        if (!(device.read(4) & (1U << 20)))
+            return Result.unsupported; // PCI Status.CapabilitiesList.
+
+        initializationPhase = "PCI capabilities";
+        uint capability = device.read(0x34) & 0xfc;
+        ulong notificationBase;
+        uint multiplier, commonBytes, notifyBytes, configBytes;
+        bool[256] visited;
+        for (uint steps; capability != 0 && steps < 48; ++steps)
+        {
+            if (capability < 0x40 || capability > 0xfc || visited[capability])
+                return Result.invalid;
+            visited[capability] = true;
+            uint header = device.read(capability);
+            if ((header & 0xff) == 9 && ((header >> 16) & 0xff) >= 16)
+            {
+                if (capability > 0xf0)
+                    return Result.invalid;
+                uint kind = header >> 24;
+                // PCI_CFG access (type 5) and optional shared-memory capabilities
+                // are not MMIO regions used by this transport. Their BAR fields
+                // may be unconfigured and must not be treated as required BARs.
+                if (kind != 1 && kind != 2 && kind != 4)
+                {
+                    capability = (header >> 8) & 0xfc;
+                    continue;
+                }
+                uint bar = device.read(capability + 4) & 0xff;
+                uint offset = device.read(capability + 8);
+                uint length = device.read(capability + 12);
+                ulong base = device.memoryBar(bar);
+                if (!base || base > ulong.max - offset || base + offset > ulong.max - length)
+                    return Result.invalid;
+                if (kind == 1)
+                {
+                    common = cast(ubyte*)(base + offset);
+                    commonBytes = length;
+                }
+                if (kind == 2)
+                {
+                    if (((header >> 16) & 0xff) < 20 || capability > 0xec)
+                        return Result.invalid;
+                    notificationBase = base + offset;
+                    notifyBytes = length;
+                    multiplier = device.read(capability + 16);
+                }
+                if (kind == 4)
+                {
+                    configuration = base + offset;
+                    configBytes = length;
+                }
+            }
+            capability = (header >> 8) & 0xfc;
+        }
+        if (capability != 0 || common is null || commonBytes < 56
+                || notificationBase == 0 || configuration == 0 || configBytes < 8
+                || (cast(ulong) common & 7) || (notificationBase & 1) || (configuration & 3))
+            return Result.unsupported;
+        initializationPhase = "device reset";
+        device.enableDma();
+        store!ubyte(Register.deviceStatus, 0);
+        uint resetPoll;
+        while (load!ubyte(Register.deviceStatus) != 0)
+            if (++resetPoll == 100_000)
+                return Result.io;
+        initializationPhase = "feature negotiation";
+        store!ubyte(Register.deviceStatus, acknowledged | driverPresent); // ACKNOWLEDGE | DRIVER.
+        store!uint(Register.deviceFeatureSelect, 1);
+        if (!(load!uint(Register.deviceFeature) & 1))
+            return Result.unsupported; // VIRTIO_F_VERSION_1 is mandatory.
+        store!uint(Register.deviceFeatureSelect, 0);
+        readOnly = (load!uint(Register.deviceFeature) & readOnlyFeature) != 0;
+        store!uint(Register.driverFeatureSelect, 0);
+        store!uint(Register.driverFeature, readOnly ? readOnlyFeature : 0);
+        store!uint(Register.driverFeatureSelect, 1);
+        store!uint(Register.driverFeature, 1);
+        store!ubyte(Register.deviceStatus, acknowledged | driverPresent | featuresAccepted); // FEATURES_OK.
+        if (!(load!ubyte(Register.deviceStatus) & featuresAccepted))
+            return Result.unsupported;
+
+        initializationPhase = "queue setup";
+        store!ushort(Register.queueSelect, 0);
+        if (load!ushort(Register.queueSize) < 8 || load!ushort(Register.queueEnable) != 0)
+            return Result.unsupported;
+        store!ushort(Register.queueSize, 8);
+        ulong notifyOffset = cast(ulong) load!ushort(Register.queueNotifyOffset) * multiplier;
+        if (notifyOffset > notifyBytes || notifyBytes - notifyOffset < 2)
+            return Result.invalid;
+        notify = cast(ushort*)(notificationBase + notifyOffset);
+
+        ulong queueMemory, requestMemory;
+        if (allocator.allocate(2, queueMemory) != Result.ok)
+            return Result.exhausted;
+        if (allocator.allocate(1, requestMemory) != Result.ok)
+        {
+            allocator.release(queueMemory, 2);
+            return Result.exhausted;
+        }
+        (cast(ubyte*) queueMemory)[0 .. 8192] = 0;
+        (cast(ubyte*) requestMemory)[0 .. 4096] = 0;
+        descriptors = cast(Descriptor*) queueMemory;
+        available = cast(ushort*)(queueMemory + 128);
+        used = cast(ushort*)(queueMemory + 4096);
+        available[0] = 1; // VIRTQ_AVAIL_F_NO_INTERRUPT.
+        request = cast(RequestHeader*) requestMemory;
+        data = cast(ubyte*)(requestMemory + 64);
+        status = cast(ubyte*)(requestMemory + 1024);
+        store!ulong(Register.queueDescriptors, queueMemory);
+        store!ulong(Register.queueDriver, cast(ulong) available);
+        store!ulong(Register.queueDevice, cast(ulong) used);
+        store!ushort(Register.queueEnable, 1);
+        initializationPhase = "capacity snapshot";
+        // A capacity update may race with two 32-bit MMIO reads. VirtIO's
+        // generation byte makes this snapshot portable across all four CPUs.
+        bool stable;
+        foreach (attempt; 0 .. 1000)
+        {
+            ubyte generation = load!ubyte(Register.configurationGeneration);
+            uint low = volatileLoad(cast(uint*) configuration);
+            uint high = volatileLoad(cast(uint*)(configuration + 4));
+            if (generation == load!ubyte(Register.configurationGeneration))
+            {
+                capacity = low | cast(ulong) high << 32;
+                stable = true;
+                break;
+            }
+        }
+        if (!stable)
+            return Result.io;
+        if (capacity == 0)
+            return Result.invalid;
+        store!ubyte(Register.deviceStatus, acknowledged | driverPresent | featuresAccepted | driverReady); // DRIVER_OK: queue buffers are now owned jointly.
+        return Result.ok;
+    }
+
+    private Result transfer(ulong sector, bool write_) @nogc nothrow
+    {
+        if (failed)
+            return Result.io;
+        if (sector >= capacity)
+            return Result.invalid;
+        if (write_ && readOnly)
+            return Result.denied;
+        volatileStore(&request.type, write_ ? 1U : 0U);
+        volatileStore(&request.reserved, 0U);
+        volatileStore(&request.sector, sector);
+        volatileStore(status, cast(ubyte) 0xff);
+        descriptors[0] = Descriptor(cast(ulong) request, 16, 1, 1);
+        descriptors[1] = Descriptor(cast(ulong) data, 512, cast(ushort)(write_ ? 1 : 3), 2);
+        descriptors[2] = Descriptor(cast(ulong) status, 1, 2, 0);
+        // Descriptor metadata is CPU-owned; the device only reads it. The
+        // release fence below publishes it together with the request header.
+        volatileStore(available + 2 + submitted % queueLength, cast(ushort) 0);
+        // Publish descriptors before advancing the index observed by the device.
+        atomicFence!(MemoryOrder.rel)();
+        volatileStore(available + 1, ++submitted);
+        atomicFence!(MemoryOrder.seq)();
+        volatileStore(notify, cast(ushort) 0);
+
+        ulong started = readCounter();
+        ulong timeout = counterFrequency() * 2;
+        while (readCounter() - started < timeout)
+        {
+            ushort index = volatileLoad(used + 1);
+            atomicFence!(MemoryOrder.acq)();
+            if (index == consumed)
+                continue;
+            auto element = (cast(UsedElement*)(used + 2)) + consumed % queueLength;
+            // DMA is outside D's memory model: an acquire fence orders accesses
+            // but does not make ordinary cached/compiler-folded loads observable.
+            UsedElement completion;
+            completion.id = volatileLoad(&element.id);
+            completion.length = volatileLoad(&element.length);
+            lastDeviceLength = completion.length;
+            lastDeviceStatus = volatileLoad(status);
+            if (cast(ushort)(index - consumed) != 1 || completion.id != 0
+                    || completion.length != (write_ ? 1 : 513) || volatileLoad(status) != 0)
+            {
+                failed = true;
+                return Result.io;
+            }
+            ++consumed;
+            return Result.ok;
+        }
+        failed = true;
+        return Result.io;
+    }
+
+    Result read(ulong sector, ubyte[] output) @nogc nothrow
+    {
+        if (output.length != 512)
+            return Result.invalid;
+        auto result = transfer(sector, false);
+        if (result == Result.ok)
+            foreach (index; 0 .. 512)
+                output[index] = volatileLoad(data + index);
+        return result;
+    }
+
+    Result write(ulong sector, const(ubyte)[] input) @nogc nothrow
+    {
+        if (input.length != 512)
+            return Result.invalid;
+        // A failed queue may still have an outstanding DMA request. Leave its
+        // buffers untouched until a future reset path establishes ownership.
+        if (failed)
+            return Result.io;
+        foreach (index; 0 .. 512)
+            volatileStore(data + index, input[index]);
+        return transfer(sector, true);
+    }
+
+    BlockDevice interface_() @nogc nothrow
+    {
+        return BlockDevice(cast(ulong)&this, capacity, &readCallback, &writeCallback);
+    }
+
+    private static Result readCallback(ulong context, ulong sector, ubyte[] output) @nogc nothrow
+    {
+        return (cast(VirtioBlock*) context).read(sector, output);
+    }
+
+    private static Result writeCallback(ulong context, ulong sector, const(ubyte)[] input) @nogc nothrow
+    {
+        return (cast(VirtioBlock*) context).write(sector, input);
+    }
+}
