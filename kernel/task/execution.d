@@ -4,6 +4,9 @@ import abi.native;
 import kernel.capability.space;
 import kernel.ipc.endpoint;
 import kernel.task.model;
+import kernel.memory.space;
+import kernel.memory.physical : PhysicalAllocator;
+import kernel.task.services;
 
 /// Register-independent return values, translated to CPU registers by arch/.
 struct Completion
@@ -17,8 +20,8 @@ struct Completion
  * Execution policy for the two initial isolated tasks.
  *
  * The boot CPU executes kernel entries with interrupts masked. APs currently
- * participate in startup/locking tests and then park; they never access this
- * scheduler. A global kernel lock is required before extending it to SMP task
+ * execute independent kernel work queues; they never access this scheduler.
+ * A global kernel lock is required before extending it to SMP task
  * execution. Keeping saved CPU frames in arch/ avoids leaking register layouts
  * into IPC and capability policy.
  */
@@ -30,11 +33,16 @@ struct Execution
     Completion[2] completions;
     bool[2] pending;
     bool[2] blocked;
+    UserMemory[2] memory;
+    KernelServices* services;
+    private PhysicalAllocator* resourceAllocator;
+    private ulong baselinePages;
     ulong ticks;
-    uint sends, calls, replies, receives, timeouts, denied, stale;
+    uint sends, calls, replies, receives, timeouts, denied, stale, exceptions;
 
-    Result initialize() @nogc nothrow
+    Result initialize(KernelServices* services = null) @nogc nothrow
     {
+        this.services = services;
         foreach (index; 0 .. capabilities.length)
         {
             uint threadId;
@@ -45,6 +53,9 @@ struct Execution
             result = capabilities[index].create(1, ObjectKind.endpoint, Rights.all, selector);
             if (result != Result.ok || selector != 0x1_0000_0001UL)
                 return Result.invalid;
+            result = capabilities[index].create(1, ObjectKind.device, Rights.write, selector);
+            if (result != Result.ok || selector != consoleCapability)
+                return Result.invalid;
         }
         scheduler.threads[1].state = ThreadState.running;
         scheduler.cursor = 1;
@@ -53,7 +64,7 @@ struct Execution
 
     static bool handles(ulong number) @nogc nothrow
     {
-        return number >= Syscall.ipcSend && number <= Syscall.capRevoke;
+        return number <= Syscall.uname;
     }
 
     private void setError(uint index, Result result) @nogc nothrow
@@ -71,6 +82,30 @@ struct Execution
         completions[index] = Completion.init;
         pending[index] = true;
         blocked[index] = false;
+        if (!handles(number))
+        {
+            setError(index, Result.unsupported);
+            return;
+        }
+        if (number == Syscall.yield_)
+            return;
+        if (number == Syscall.abiVersion)
+        {
+            completions[index].result = nativeAbiVersion;
+            return;
+        }
+        if (number == Syscall.exit_)
+        {
+            stop(index);
+            return;
+        }
+        if (number == Syscall.write || number >= Syscall.memoryReserve)
+        {
+            long result = services is null ? -cast(long) Result.unsupported
+                : services.invoke(index + 1, memory[index], capabilities[index], number, argument, word, timeout);
+            completions[index].result = cast(ulong) result;
+            return;
+        }
         Message message;
         message.length = 1;
         message.words[0] = word;
@@ -159,13 +194,59 @@ struct Execution
 
     void tick() @nogc nothrow
     {
-        endpoint.expire(scheduler, ++ticks);
+        advance(1);
+    }
+
+    void advance(ulong elapsed) @nogc nothrow
+    {
+        if (elapsed > ulong.max - ticks)
+            ticks = ulong.max;
+        else
+            ticks += elapsed;
+        endpoint.expire(scheduler, ticks);
     }
 
     void stop(uint index) @nogc nothrow
     {
+        if (!alive(index))
+            return;
         endpoint.cancel(scheduler, index + 1);
         scheduler.threads[index + 1].state = ThreadState.stopped;
+        memory[index].clear();
+        if (services !is null)
+            services.closeOwner(index + 1);
+    }
+
+    void stopFault(uint index) @nogc nothrow
+    {
+        if (alive(index))
+            ++exceptions;
+        stop(index);
+    }
+
+    bool alive(uint index) const @nogc nothrow
+    {
+        auto state = scheduler.threads[index + 1].state;
+        return state != ThreadState.stopped && state != ThreadState.unused;
+    }
+
+    /// Start accounting after architecture-owned image, stack and table setup.
+    /// Those bootstrap allocations remain pinned; anonymous frames are reclaimable.
+    void beginResourceAccounting(ref PhysicalAllocator allocator) @nogc nothrow
+    {
+        resourceAllocator = &allocator;
+        baselinePages = allocator.available;
+    }
+
+    bool resourcesReclaimed() const @nogc nothrow
+    {
+        if (resourceAllocator is null || resourceAllocator.available != baselinePages)
+            return false;
+        foreach (index; 0 .. memory.length)
+            if (alive(cast(uint) index) || memory[index].faults < 4)
+                return false;
+        return services !is null && services.filesystem !is null
+            && services.filesystem.openHandles == 0;
     }
 
     /// Return the next task index, or uint.max if none is runnable.
@@ -198,7 +279,7 @@ struct Execution
 
     bool testsPassed() const @nogc nothrow
     {
-        return sends >= 2 && receives >= 2 && calls != 0 && replies != 0
+        return exceptions >= 2 && sends >= 2 && receives >= 2 && calls != 0 && replies != 0
             && timeouts != 0 && denied != 0 && stale >= 2;
     }
 }
