@@ -3,6 +3,8 @@ import abi.bootinfo;
 import abi.native;
 import kernel.memory.physical;
 import kernel.smp.manager;
+import kernel.smp.work : workers;
+import arch.cpu : cpu_relax;
 import arch.firmware.topology;
 import arch.x86_64.machine : cpu_id, read_cr3, read_msr;
 import kernel.main : panic;
@@ -144,8 +146,9 @@ extern (C) void apMain()
         ++increments;
         workLock.unlock();
     }
-    if (cpuManager.acknowledge(index) != Result.ok)
+    if (workers.activate(index) != Result.ok || cpuManager.acknowledge(index) != Result.ok)
         arch_halt();
     atomicStore(completed, 1U);
+    workers.run(index, &cpu_relax);
     arch_halt();
 }

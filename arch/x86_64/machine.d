@@ -2,7 +2,12 @@ module arch.x86_64.machine;
 import abi.bootinfo;
 import abi.native;
 import kernel.task.execution;
+import kernel.task.idle : waitForRunnable;
+import kernel.task.services : systemServices;
+import kernel.memory.virtual_ : MapFlags;
+import arch.x86_64.memory : updateUserPage;
 import kernel.memory.physical;
+import kernel.memory.device;
 import drivers.uart.console;
 import kernel.main : panic;
 
@@ -18,7 +23,7 @@ extern (C) @nogc nothrow
     void context_enter(void* frame);
     void isr_timer();
     void isr_syscall();
-    void isr_page_fault();
+    extern __gshared ulong[32] exception_entries;
     void isr_fatal();
     extern __gshared ubyte user_program_begin, user_program_end;
     void arch_test_exit(uint code);
@@ -103,7 +108,8 @@ void tables()
     tss.ist[0] = cast(ulong)(faultStack.ptr + faultStack.length);
     foreach (i; 0 .. 256)
         gate(i, cast(ulong)&isr_fatal, 0x8e, 1);
-    gate(14, cast(ulong)&isr_page_fault, 0x8e);
+    foreach (i; 0 .. 32)
+        gate(i, exception_entries[i], i == 3 || i == 4 ? 0xee : 0x8e, i == 8 ? 1 : 0);
     gate(32, cast(ulong)&isr_timer, 0x8e);
     gate(128, cast(ulong)&isr_syscall, 0xee);
     auto gdtr = TablePointer(55, cast(ulong) gdt.ptr);
@@ -131,6 +137,26 @@ void makeTask(ref PhysicalAllocator allocator, uint id)
     for (uint i; i < 512; ++i)
         (cast(ulong*) kernelPd)[i] = cast(ulong) i * 0x200000 | present | writable | largePage;
     (cast(ulong*) userPd)[0] = userPt | userTable;
+    // Retain driver MMIO after replacing the firmware's identity map. PCI
+    // apertures need supervisor, uncacheable and NX mappings, not user access.
+    foreach (window; deviceWindows[0 .. deviceWindowCount])
+        for (ulong address = window.base & ~0x1fffffUL; address < window.base + window.bytes; address += 0x200000)
+        {
+            ulong topIndex = address >> 39;
+            if (topIndex >= 256)
+                panic("PCI aperture exceeds bootstrap x86 address width");
+            if (!(pml4[topIndex] & present))
+                pml4[topIndex] = page(allocator) | present | writable;
+            auto directory = cast(ulong*)(pml4[topIndex] & 0x000ffffffffff000UL);
+            ulong upper = (address >> 30) & 511;
+            if (!(directory[upper] & present))
+                directory[upper] = page(allocator) | present | writable;
+            auto entries = cast(ulong*)(directory[upper] & 0x000ffffffffff000UL);
+            ulong slot = (address >> 21) & 511;
+            if (entries[slot] & userAccessible)
+                panic("PCI MMIO overlaps user aperture");
+            entries[slot] = address | present | writable | largePage | noExecute | (1UL << 4) | (1UL << 3);
+        }
     ulong code = page(allocator, 4), stack = page(allocator);
     auto length = cast(size_t)(&user_program_end - &user_program_begin);
     if (length > 16384)
@@ -139,6 +165,11 @@ void makeTask(ref PhysicalAllocator allocator, uint id)
     foreach (index; 0 .. 4)
         (cast(ulong*) userPt)[index] = (code + index * 4096) | present | userAccessible; // RX, user.
     (cast(ulong*) userPt)[8] = stack | userTable | noExecute; // Pages 4..7 remain unmapped guards.
+    auto memory = &execution.memory[id];
+    memory.initialize(&allocator, &updateUserPage, root, userPt, 0x40000000 + 0x10000, 0x40000000);
+    if (memory.track(0x40000000, code, 4, MapFlags.read | MapFlags.execute) != Result.ok
+            || memory.track(0x40008000, stack, 1, MapFlags.read | MapFlags.write) != Result.ok)
+        panic("initial user memory ownership");
     tasks[id].cr3 = root;
     tasks[id].stack = page(allocator, 4) + 4 * 4096;
     tasks[id].frame = cast(Frame*)(tasks[id].stack - Frame.sizeof);
@@ -172,11 +203,12 @@ void timer()
 
 void runUsers(ref PhysicalAllocator allocator, BootInfo* info)
 {
-    if (execution.initialize() != Result.ok)
+    if (execution.initialize(&systemServices) != Result.ok)
         panic("initial task policy");
     tables();
     makeTask(allocator, 0);
     makeTask(allocator, 1);
+    execution.beginResourceAccounting(allocator);
     // Firmware may place its stack beyond our low identity map: switch directly to a private stack.
     line("PASS x86-64 two hardware address spaces prepared (RX code, RW NX stacks)");
     line("PASS x86-64 exceptions and syscall gate installed");
@@ -193,9 +225,9 @@ Frame* schedule(Frame* saved)
     tasks[current].frame = saved;
     uint next = execution.next(current);
     if (next == uint.max)
+        next = waitForRunnable(execution, current);
+    if (next == uint.max)
     {
-        if (tasks[0].alive || tasks[1].alive)
-            panic("initial tasks deadlocked; idle thread is not installed");
         finish();
     }
     current = next;
@@ -218,6 +250,9 @@ void finish()
         panic("userspace/preemption/isolation test incomplete");
     if (!execution.testsPassed())
         panic("capability IPC hardware tests incomplete");
+    if (!execution.resourcesReclaimed())
+        panic("user memory and file exit reclamation");
+    line("PASS user anonymous memory and file handles reclaimed on exit");
     line("PASS capability-checked cross-address-space IPC call/reply and timeout");
     line("PASS ring 3 syscalls from both address spaces");
     write("PASS timer preemption switches=");
@@ -242,56 +277,38 @@ extern (C) Frame* interrupt_dispatch(Frame* frame, uint vector)
         return schedule(frame);
     }
     ++tasks[current].syscalls;
-    if (Execution.handles(frame.rax))
-    {
-        execution.invoke(current, frame.rax, frame.rdi, frame.rsi, frame.rdx);
-        return schedule(frame);
-    }
-    switch (frame.rax)
-    {
-    case Syscall.yield_:
-        frame.rax = 0;
-        return schedule(frame);
-    case Syscall.write:
-        // Only the four user RX image pages are accepted; copy never follows arbitrary user pointers.
-        if (frame.rdi < 0x40000000 || frame.rsi > 512 || frame.rdi - 0x40000000 > 16384 - frame.rsi)
-        {
-            frame.rax = cast(ulong)-cast(long) Result.denied;
-        }
-        else
-        {
-            write("task ");
-            hex(current + 1);
-            write(": ");
-            write((cast(const(char)*) frame.rdi)[0 .. cast(size_t) frame.rsi]);
-            frame.rax = frame.rsi;
-        }
-        return frame;
-    case Syscall.exit_:
-        tasks[current].alive = false;
-        execution.stop(current);
-        return schedule(frame);
-    case Syscall.abiVersion:
-        frame.rax = nativeAbiVersion;
-        return frame;
-    default:
-        frame.rax = cast(ulong)-cast(long) Result.unsupported;
-        return frame;
-    }
+    execution.invoke(current, frame.rax, frame.rdi, frame.rsi, frame.rdx);
+    tasks[current].alive = execution.alive(current);
+    return schedule(frame);
 }
 
-extern (C) Frame* page_fault_dispatch(ulong* saved, ulong address)
+extern (C) Frame* exception_dispatch(ulong* saved, ulong address)
 {
-    // Hardware error code is between the 15 saved GPRs and the IRET frame.
-    ulong error = saved[15], cs = saved[17];
-    if ((cs & 3) != 3 || address != 0x02000000 || (error & 7) != 7 || current != 0)
-        panic("unexpected page fault");
-    isolationPassed = true;
-    line("PASS user write to supervisor page rejected by hardware");
+    ulong vector = saved[15], error = saved[16], cs = saved[18];
+    if ((cs & 3) != 3 || vector == 2 || vector == 8 || vector == 18)
+        panic("kernel CPU exception");
+    // Discard vector/error while preserving GPRs and the hardware IRET frame.
+    for (uint i = 15; i != 0; --i)
+        saved[i + 1] = saved[i - 1];
+    auto frame = cast(Frame*)(saved + 2);
+    if (vector == 14)
+    {
+        uint access = error & 16 ? MapFlags.execute : error & 2 ? MapFlags.write : MapFlags.read;
+        if (!(error & 1) && execution.memory[current].fault(address, access) == Result.ok)
+            return frame;
+        if (address == 0x02000000 && (error & 7) == 7 && current == 0)
+        {
+            isolationPassed = true;
+            line("PASS user write to supervisor page rejected by hardware");
+        }
+        else
+            line("User task terminated: invalid memory access");
+    }
+    else
+        line("PASS user CPU exception contained to its task");
     tasks[current].alive = false;
-    execution.stop(current);
-    // Dead task frame is never resumed, so no error-code removal is necessary.
-    return schedule(cast(Frame*) saved);
+    execution.stopFault(current);
+    return schedule(frame);
 }
 
 extern (C) void fatal_exception(ulong* frame)

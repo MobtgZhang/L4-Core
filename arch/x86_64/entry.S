@@ -32,4 +32,8 @@ arch_test_exit:
     mov %edi, %eax
     out %eax, %dx
     jmp arch_halt
+.global cpu_relax
+cpu_relax:
+    pause
+    ret
 .section .note.GNU-stack,"",@progbits
