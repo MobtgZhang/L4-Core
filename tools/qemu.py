@@ -119,7 +119,7 @@ def boot(arch, timeout=75, cpus=2, interactive=False, screenshots=False, display
                 send_menu_key(b'2', '2')
             if b'BOOT TEST PASS' in capture:
                 if probe is not None:
-                    probe.capture(out/'kernel-vga.png', 'kernel')
+                    probe.capture(out/'kernel-vga.png', 'kernel', uname_machine=arch)
                 passed = True
                 break
             if process.poll() is not None:
@@ -152,14 +152,22 @@ def boot(arch, timeout=75, cpus=2, interactive=False, screenshots=False, display
                  'PASS framebuffer encoding clipping stride and glyph contracts',
                  'PASS user write to supervisor page rejected by hardware',
                  'PASS timer preemption',
+                 'PASS userspace demand paging files and managed IO',
+                 'PASS user anonymous memory and file handles reclaimed on exit',
+                 'PASS userspace IPC timeout with no runnable peer',
+                 '$ uname -a',
+                 'L4-Core l4-core 0.1.0-dev SMP BetterC ' + arch,
+                 'PASS user CPU exception contained to its task',
                  'PASS capability-checked cross-address-space IPC call/reply and timeout',
                  'PASS VirtIO PCI block device initialized',
+                 'PASS managed block driver resource ownership',
                  'PASS default EXT4 root mounted from hardware block device',
                  'PASS four system font families streamed from EXT4 root',
                  'PASS hardware block write read and restore',
                  f'SMP discovered CPUs=0x{cpus:016x}']
     if cpus > 1:
-        required += ['PASS hardware SMP startup and shared lock stress']
+        required += ['PASS hardware SMP startup and shared lock stress',
+                     'PASS SMP concurrent work dispatch and completion']
     if exercise_menu:
         required += ['PASS UEFI GOP memory map initialized', 'DIAGNOSTICS kernel entry=']
         if not memory_map_captured:

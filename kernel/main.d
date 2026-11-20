@@ -2,6 +2,7 @@ module kernel.main;
 import abi.bootinfo;
 import abi.native;
 import kernel.memory.physical;
+import kernel.memory.device : retainDeviceWindow;
 import drivers.uart.console;
 import tests.contracts;
 import tests.storage : storageTest;
@@ -10,14 +11,22 @@ import drivers.video.vga : VgaDisplay;
 import servers.vfs.service;
 import servers.vfs.initrd;
 import servers.device_manager.service;
+import kernel.task.services;
+import servers.storage.service;
 
 __gshared PhysicalAllocator physical;
 __gshared Vfs rootfs;
 __gshared DeviceManager deviceManager;
 __gshared VgaDisplay display;
+__gshared StorageService storage;
 extern (C) void arch_halt() @nogc nothrow;
 extern (C) void arch_test_exit(uint code) @nogc nothrow;
 import arch.platform : startPlatform, consoleResource;
+
+private void mirrorConsole(const(ubyte)[] bytes) @nogc nothrow
+{
+    display.writeConsole(bytes);
+}
 
 extern (C) void kernel_main(BootInfo* info) @nogc nothrow
 {
@@ -34,6 +43,9 @@ extern (C) void kernel_main(BootInfo* info) @nogc nothrow
         panic("native VGA display initialization");
     if (display.showBoot() != Result.ok)
         panic("native VGA framebuffer readback");
+    if (retainDeviceWindow(display.physicalAddress, 1024 * 768 * 4) != Result.ok)
+        panic("retain native console framebuffer");
+    consoleMirror = &mirrorConsole;
     line("PASS native VGA mode programmed after ExitBootServices");
     line("PASS native VGA framebuffer readback");
     if (physical.initialize(info) != Result.ok)
@@ -62,14 +74,30 @@ extern (C) void kernel_main(BootInfo* info) @nogc nothrow
     write(cast(const(char)[]) buffer[0 .. count]);
     line("PASS initrd filesystem mounted");
     Resource[1] serial = [consoleResource];
-    if (deviceManager.register_(1, serial[], null, &deviceWrite, 0) != Result.ok || deviceManager.bind(1, 1) != Result
+    if (deviceManager.register_(1, serial[], null, &deviceWrite, 0) != Result.ok || deviceManager.bind(1, systemDeviceOwner) != Result
             .ok)
         panic("serial driver binding");
-    if (deviceManager.write(1, 1, 0, cast(const(ubyte)[]) "PASS managed console IO\n", count) != Result.ok)
+    if (deviceManager.write(1, systemDeviceOwner, 0, cast(const(ubyte)[]) "PASS managed console IO\n", count) != Result.ok)
         panic("console IO");
     if (!initializeClock())
         panic("platform monotonic clock");
-    storageTest(physical, rootfs);
+    auto storageResult = storage.initialize(physical, deviceManager, rootfs);
+    if (storageResult != Result.ok)
+    {
+        write("Storage phase: ");
+        write(storage.transport.initializationPhase);
+        write(" result=");
+        hex(cast(ulong) storageResult);
+        write("\n");
+        panic("managed EXT4 storage initialization");
+    }
+    line("PASS VirtIO PCI block device initialized");
+    line("PASS managed block driver resource ownership");
+    storageTest(storage, rootfs);
+    if (rootfs.mountMemory("/tmp") != Result.ok)
+        panic("writable RAM mount");
+    systemServices.filesystem = &rootfs;
+    systemServices.devices = &deviceManager;
     startPlatform(physical, info);
     arch_halt();
 }

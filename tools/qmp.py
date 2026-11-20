@@ -49,7 +49,7 @@ class DisplayProbe:
             if "return" in response:
                 return response["return"]
 
-    def capture(self, output, stage):
+    def capture(self, output, stage, uname_machine=None):
         """Pause for a consistent capture; always resume, even on failed checks."""
         # The serial GOP marker is sent just before painting the menu. Retry
         # briefly if QMP catches that paint in progress, within its 3s timeout.
@@ -64,7 +64,7 @@ class DisplayProbe:
                 ppm = Path(output).with_suffix(".ppm")
                 self.execute("screendump", {"filename": str(ppm)})
                 width, height, pixels = read_ppm(ppm)
-                verify_pixels(width, height, pixels, stage)
+                verify_pixels(width, height, pixels, stage, uname_machine)
                 write_png(output, width, height, pixels)
                 return
             except ValueError:
@@ -103,7 +103,7 @@ def read_ppm(path):
     return width, height, pixels
 
 
-def verify_pixels(width, height, pixels, stage):
+def verify_pixels(width, height, pixels, stage, uname_machine=None):
     if width < 800 or height < 600:
         raise ValueError(f"{stage}: unexpected display size {width}x{height}")
     samples = [(0, 0, 0x38B6A4), (0, 12, 0x101820)]
@@ -143,6 +143,11 @@ def verify_pixels(width, height, pixels, stage):
     if stage == 'kernel':
         text_matches('Sarasa Mono SC: Aa Bb Cc Xx Yy Zz 0123456789',
                      48, 420, 2, 0xD5E3EB)
+        if uname_machine is not None:
+            text_matches('$ uname -a', 48, 548, 2, 0xD5E3EB)
+            identity = 'L4-Core l4-core 0.1.0-dev SMP BetterC ' + uname_machine
+            for row, start in enumerate(range(0, len(identity), 58)):
+                text_matches(identity[start:start + 58], 48, 584 + row * 36, 2, 0xD5E3EB)
 
 
 def write_png(path, width, height, pixels):
