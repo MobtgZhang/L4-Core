@@ -10,6 +10,8 @@ import servers.vfs.service;
 import servers.device_manager.service;
 import drivers.virtio.queue;
 import tests.ipc : ipcContracts;
+import tests.management : managementContracts;
+import tests.runtime : runtimeContracts;
 import tests.fat16 : fat16Contracts;
 import tests.video : videoContracts;
 
@@ -163,6 +165,8 @@ uint contracts(Report report) @nogc nothrow
     queue.used[1] = 2;
     check(queue.complete(done, bytes) == Result.io, "FAIL virtqueue malicious id");
     report("PASS virtqueue contracts (simulated DMA)");
+    failures += managementContracts(report);
+    failures += runtimeContracts(report);
     failures += ipcContracts(report);
     failures += fat16Contracts(report);
     failures += videoContracts(report);

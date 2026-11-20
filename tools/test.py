@@ -13,16 +13,20 @@ out.mkdir(parents=True, exist_ok=True)
 # into the host executable: contract tests operate on local buffers and mocks.
 hardware_sources = {
     'kernel/support.d',
+    'kernel/task/idle.d',
+    'runtime/memory.d',
     'drivers/uart/console.d',
     'kernel/smp/bootstrap.d',
     'drivers/pci/device.d',
     'drivers/virtio/block.d',
+    'servers/storage/service.d',
     'drivers/video/vga.d',
 }
 sources = [source for source in COMMON if source not in hardware_sources]
 contracts = [
     'boot/common/elf.d',
-    'tests/contracts.d',
+    'tests/contracts.d', 'tests/management.d',
+    'tests/runtime.d',
     'tests/ipc.d',
     'tests/fat16.d',
     'tests/video.d',

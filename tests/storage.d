@@ -1,35 +1,23 @@
 module tests.storage;
 
 import abi.native;
-import drivers.virtio.block;
+import servers.storage.service;
 import drivers.uart.console;
 import kernel.main : panic;
 import kernel.memory.physical;
 import servers.vfs.disk;
 import servers.vfs.service : Vfs;
 
-// Storage is exercised before installing the kernel's restricted page tables.
-// The bootstrap driver and all its DMA buffers must outlive this operation.
-private __gshared VirtioBlock storage;
-
-void storageTest(ref PhysicalAllocator allocator, ref Vfs root) @nogc nothrow
+// The production service owns hardware and mounts; this module only verifies it.
+void storageTest(ref StorageService service, ref Vfs root) @nogc nothrow
 {
-    auto result = storage.initialize(allocator, 1);
-    if (result != Result.ok)
-    {
-        write("VirtIO initialization phase: ");
-        write(storage.initializationPhase);
-        write(" result=");
-        hex(cast(ulong) result);
-        write("\n");
-        panic("VirtIO data disk initialization");
-    }
-    line("PASS VirtIO PCI block device initialized");
-    auto disk = storage.interface_();
+    auto storage = &service.transport;
+    auto disk = service.interface_();
+    Result result;
     DiskFilesystem filesystem;
     if (filesystem.mount(disk) != Result.ok)
         panic("EXT4 root volume");
-    if (filesystem.kind != FilesystemKind.ext4 || root.mountRoot(disk) != Result.ok)
+    if (filesystem.kind != FilesystemKind.ext4)
         panic("default EXT4 root mount");
     ubyte[128] contents;
     size_t count;
@@ -120,6 +108,10 @@ void storageTest(ref PhysicalAllocator allocator, ref Vfs root) @nogc nothrow
         hex(storage.submitted);
         write(" consumed=");
         hex(storage.consumed);
+        write(" usedIndex=");
+        hex(storage.lastUsedIndex);
+        write(" deviceId=");
+        hex(storage.lastDeviceId);
         write("\n");
     }
     if (writeResult != Result.ok || readResult != Result.ok || !matches

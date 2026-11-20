@@ -4,6 +4,7 @@ import abi.native : Result;
 import drivers.block.device;
 import servers.vfs.disk;
 import servers.vfs.service : Vfs, NodeKind;
+import servers.storage.partition : Partition;
 import core.stdc.stdio : FILE, fopen, fclose, fseek, ftell, fread, printf;
 import core.stdc.string : strlen;
 
@@ -96,6 +97,18 @@ extern(C) int main(int argc, char** argv) @nogc nothrow
                 && output[0 .. 4] == [0, 0, 0, 0], "sparse hole");
         check(fs.read("/SPARSE", 32767, output[0 .. 2], count) == Result.ok && count == 2
                 && output[0] == 0 && output[1] == 'S', "sparse data boundary");
+    }
+    if (expected == FilesystemKind.ext2 || expected == FilesystemKind.ext3)
+    {
+        Vfs root;
+        root.initialize();
+        Partition whole = Partition(0, device.sectors, 0, 0);
+        check(root.mountRootPartition(device, whole) == Result.ok, "VFS EXT2/3 partition root transition");
+        check(root.read("/README.TXT", 0, output[], count) == Result.ok
+                && output[0 .. count] == cast(const(ubyte)[]) "D-L4 filesystem integration\n",
+                "VFS EXT2/3 root read");
+        check(root.write("/README.TXT", 0, output[], count) == Result.unsupported && count == 0,
+                "EXT2/3 root mutation contract");
     }
     if (expected == FilesystemKind.ext4)
     {
