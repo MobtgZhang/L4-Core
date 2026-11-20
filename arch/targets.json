@@ -60,7 +60,7 @@
     "pe_machine": 20580,
     "relative_relocation": 3,
     "kernel_base": "0x88000000",
-    "user_base": "0x40000000",
+    "user_base": "0x100000000",
     "compiler_flags": [
       "-code-model=medium",
       "-mattr=+m,+a,+f,+d,+c"
