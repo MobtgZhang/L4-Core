@@ -54,9 +54,28 @@ struct AddressSpace
         return Result.notFound;
     }
 
+    Result protect(ulong va, uint flags) @nogc nothrow
+    {
+        if (!(flags & MapFlags.read) || (flags & ~31U))
+            return Result.invalid;
+        if ((flags & (MapFlags.write | MapFlags.execute)) == (MapFlags.write | MapFlags.execute))
+            return Result.denied;
+        foreach (ref entry; entries[0 .. count])
+            if (entry.va == va)
+            {
+                if ((flags & MapFlags.user) && !(entry.flags & MapFlags.user))
+                    return Result.denied;
+                entry.flags = flags;
+                return Result.ok;
+            }
+        return Result.notFound;
+    }
+
     Result translate(ulong va, uint access, out ulong pa) const @nogc nothrow
     {
         pa = 0;
+        if (!access || (access & ~31U))
+            return Result.invalid;
         foreach (ref e; entries[0 .. count])
             if (va >= e.va && va - e.va < e.pages * 4096)
             {
