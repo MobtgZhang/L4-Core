@@ -18,3 +18,9 @@ native_invoke:
     st.d $a2, $a5, 0
     jr $ra
 .section .note.GNU-stack,"",@progbits
+
+.text
+.balign 4
+.global native_fault_probe
+native_fault_probe:
+    .word 0

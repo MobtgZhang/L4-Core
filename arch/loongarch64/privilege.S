@@ -5,6 +5,7 @@
 la_refill:
     csrwr $t0, 0x8b
     csrrd $t0, 0x1b
+    lddir $t0, $t0, 3
     lddir $t0, $t0, 2
     lddir $t0, $t0, 1
     ldpte $t0, 0
@@ -81,7 +82,8 @@ la_enter:
     csrwr $t0, 0x88
     li.w $t0, ((9<<25)|(30<<20)|(9<<15)|(21<<10)|(9<<5)|12)
     csrwr $t0, 0x1c
-    csrwr $zero, 0x1d
+    li.w $t0, ((9<<6)|39)
+    csrwr $t0, 0x1d
     li.w $t0, 12
     csrwr $t0, 0x1e
     csrwr $t0, 0x8e

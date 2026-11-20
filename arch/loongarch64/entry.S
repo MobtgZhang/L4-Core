@@ -18,4 +18,8 @@ arch_halt:
 .global arch_test_exit
 arch_test_exit:
     b arch_halt
+.global cpu_relax
+cpu_relax:
+    nop
+    jr $ra
 .section .note.GNU-stack,"",@progbits
