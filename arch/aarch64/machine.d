@@ -2,7 +2,12 @@ module arch.aarch64.machine;
 import abi.bootinfo;
 import abi.native;
 import kernel.task.execution;
+import kernel.task.idle : waitForRunnable;
+import kernel.task.services : systemServices;
+import kernel.memory.virtual_ : MapFlags;
+import arch.aarch64.memory : updateUserPage;
 import kernel.memory.physical;
+import kernel.memory.device;
 import kernel.main : panic;
 import drivers.uart.console;
 import core.volatile : volatileLoad, volatileStore;
@@ -65,6 +70,26 @@ private void makeTask(ref PhysicalAllocator allocator, uint index)
     (cast(ulong*) root)[1] = 0x40000000UL | blockDescriptor | innerShareable | accessFlag | userExecuteNever; // Supervisor RAM block, EL0 execute never.
     (cast(ulong*) root)[4] = middle | tableOrPage;
     (cast(ulong*) middle)[0] = leaf | tableOrPage;
+    // A 48-bit top level also covers virt's PCI high-MMIO aperture above
+    // 512 GiB. Firmware may place modern VirtIO BARs in that aperture.
+    ulong top = page(allocator);
+    (cast(ulong*) top)[0] = root | tableOrPage;
+    foreach (window; deviceWindows[0 .. deviceWindowCount])
+        for (ulong address = window.base & ~0x3fffffffUL; address < window.base + window.bytes; address += 0x40000000)
+        {
+            ulong topIndex = address >> 39;
+            if (topIndex >= 512)
+                panic("PCI aperture exceeds AArch64 address width");
+            auto topEntries = cast(ulong*) top;
+            if (!topEntries[topIndex])
+                topEntries[topIndex] = page(allocator) | tableOrPage;
+            auto directory = cast(ulong*)(topEntries[topIndex] & 0x0000fffffffff000UL);
+            ulong slot = (address >> 30) & 511;
+            if ((directory[slot] & 3) == tableOrPage)
+                panic("PCI MMIO overlaps user aperture");
+            directory[slot] = address | blockDescriptor | deviceMemory | accessFlag
+                | privilegedExecuteNever | userExecuteNever;
+        }
     ulong code = page(allocator, 4), stack = page(allocator), kstack = page(allocator, 4) + 16384;
     auto length = cast(size_t)(&user_program_end - &user_program_begin);
     if (length > 16384)
@@ -73,12 +98,17 @@ private void makeTask(ref PhysicalAllocator allocator, uint index)
     foreach (pageIndex; 0 .. 4)
         (cast(ulong*) leaf)[pageIndex] = (code + pageIndex * 4096) | userPage | readOnly | privilegedExecuteNever; // EL0 RX, EL1 PXN.
     (cast(ulong*) leaf)[8] = stack | userPage | privilegedExecuteNever | userExecuteNever; // EL0 RW, PXN UXN.
+    auto memory = &execution.memory[index];
+    memory.initialize(&allocator, &updateUserPage, top, leaf, 0x100000000 + 0x10000, ulong.max);
+    if (memory.track(0x100000000, code, 4, MapFlags.read | MapFlags.execute) != Result.ok
+            || memory.track(0x100008000, stack, 1, MapFlags.read | MapFlags.write) != Result.ok)
+        panic("initial user memory ownership");
     auto frame = cast(Frame*)(kstack - Frame.sizeof);
     *frame = Frame.init;
     frame.pc = 0x100000000;
     frame.sp = 0x100009000;
     frame.x[19] = index + 1;
-    tasks[index] = UserTask(root, frame, true, 0, 0);
+    tasks[index] = UserTask(top, frame, true, 0, 0);
 }
 
 private void timer()
@@ -95,12 +125,13 @@ private void timer()
 
 void runUsers(ref PhysicalAllocator allocator, BootInfo* info)
 {
-    if (execution.initialize() != Result.ok)
+    if (execution.initialize(&systemServices) != Result.ok)
         panic("initial task policy");
     if (a64_level() != 4)
         panic("AArch64 expects firmware EL1");
     makeTask(allocator, 0);
     makeTask(allocator, 1);
+    execution.beginResourceAccounting(allocator);
     timer();
     line("PASS AArch64 page tables, EL0 contexts and GICv2 timer prepared");
     a64_enter(tasks[0].root, tasks[0].frame);
@@ -111,14 +142,17 @@ private Frame* schedule(Frame* saved)
     tasks[current].frame = saved;
     uint next = execution.next(current);
     if (next == uint.max)
+        next = waitForRunnable(execution, current);
+    if (next == uint.max)
     {
-        if (tasks[0].alive || tasks[1].alive)
-            panic("initial tasks deadlocked; idle thread is not installed");
         if (!isolationPassed || !preemptions || !tasks[0].syscalls || !tasks[1].syscalls || !tasks[0].ticks || !tasks[1]
                 .ticks)
             panic("AArch64 userspace tests incomplete");
         if (!execution.testsPassed())
             panic("capability IPC hardware tests incomplete");
+        if (!execution.resourcesReclaimed())
+            panic("user memory and file exit reclamation");
+        line("PASS user anonymous memory and file handles reclaimed on exit");
         line("PASS capability-checked cross-address-space IPC call/reply and timeout");
         line("PASS EL0 syscalls from both address spaces");
         write("PASS timer preemption switches=");
@@ -157,12 +191,23 @@ extern (C) Frame* a64_dispatch(Frame* frame, ulong irq, ulong esr, ulong address
             ++preemptions;
         return schedule(frame);
     }
-    if ((esr >> 26) == 0x24 && address == 0x48000000 && (esr & 64) && current == 0)
+    ulong exceptionClass = esr >> 26;
+    if (exceptionClass == 0x24 || exceptionClass == 0x20)
     {
-        isolationPassed = true;
+        uint access = exceptionClass == 0x20 ? MapFlags.execute : esr & 64 ? MapFlags.write : MapFlags.read;
+        // DFSC/IFSC 4..7 denote translation faults; permission faults must not
+        // be reinterpreted as anonymous page allocation requests.
+        if ((esr & 0x3c) == 4 && execution.memory[current].fault(address, access) == Result.ok)
+            return frame;
+        if (address == 0x48000000 && (esr & 64) && current == 0)
+        {
+            isolationPassed = true;
+            line("PASS user write to supervisor page rejected by hardware");
+        }
+        else
+            line("User task terminated: invalid memory access");
         tasks[current].alive = false;
-        execution.stop(current);
-        line("PASS user write to supervisor page rejected by hardware");
+        execution.stopFault(current);
         return schedule(frame);
     }
     if ((esr >> 26) != 0x15)
@@ -172,47 +217,15 @@ extern (C) Frame* a64_dispatch(Frame* frame, ulong irq, ulong esr, ulong address
         write(" FAR=");
         hex(address);
         write("\n");
-        panic("unexpected EL0 exception");
+        line("PASS user CPU exception contained to its task");
+        tasks[current].alive = false;
+        execution.stopFault(current);
+        return schedule(frame);
     }
     ++tasks[current].syscalls;
-    if (Execution.handles(frame.x[8]))
-    {
-        execution.invoke(current, frame.x[8], frame.x[0], frame.x[1], frame.x[2]);
-        return schedule(frame);
-    }
-    switch (frame.x[8])
-    {
-    case Syscall.yield_:
-        frame.x[0] = 0;
-        return schedule(frame);
-    case Syscall.write:
-        ulong addr = frame.x[0], bytes = frame.x[1];
-        if (addr < 0x100000000 || bytes > 512 || addr - 0x100000000 > 16384 - bytes)
-            frame.x[0] = cast(ulong)-cast(long) Result.denied;
-        else
-        {
-            auto root = cast(ulong*) tasks[current].root;
-            auto middle = cast(ulong*)(root[4] & 0x0000fffffffff000UL);
-            auto leaf = cast(ulong*)(middle[0] & 0x0000fffffffff000UL);
-            ulong physical = (leaf[0] & 0x0000fffffffff000UL) + addr - 0x100000000;
-            write("task ");
-            hex(current + 1);
-            write(": ");
-            write((cast(const(char)*) physical)[0 .. cast(size_t) bytes]);
-            frame.x[0] = bytes;
-        }
-        return frame;
-    case Syscall.exit_:
-        tasks[current].alive = false;
-        execution.stop(current);
-        return schedule(frame);
-    case Syscall.abiVersion:
-        frame.x[0] = nativeAbiVersion;
-        return frame;
-    default:
-        frame.x[0] = cast(ulong)-cast(long) Result.unsupported;
-        return frame;
-    }
+    execution.invoke(current, frame.x[8], frame.x[0], frame.x[1], frame.x[2]);
+    tasks[current].alive = execution.alive(current);
+    return schedule(frame);
 }
 
 extern (C) void a64_exception(ulong esr, ulong pc, ulong address)

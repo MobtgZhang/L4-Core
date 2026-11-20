@@ -19,4 +19,8 @@ arch_halt:
 .global arch_test_exit
 arch_test_exit:
     b arch_halt
+.global cpu_relax
+cpu_relax:
+    yield
+    ret
 .section .note.GNU-stack,"",%progbits

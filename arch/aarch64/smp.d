@@ -2,6 +2,8 @@ module arch.aarch64.smp;
 import abi.native;
 import abi.bootinfo;
 import kernel.smp.bootstrap;
+import kernel.smp.work : workers;
+import arch.cpu : cpu_relax;
 import kernel.memory.physical;
 import drivers.uart.console;
 
@@ -52,5 +54,6 @@ void initializeSmp(ref PhysicalAllocator allocator, BootInfo* info)
 extern (C) void a64_ap_main(ApContext* context)
 {
     bootstrap.acknowledge(cast(uint) context.index);
+    workers.run(cast(uint) context.index, &cpu_relax);
     arch_halt();
 }

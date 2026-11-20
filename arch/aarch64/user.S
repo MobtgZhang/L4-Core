@@ -17,3 +17,9 @@ native_invoke:
     str x2, [x5]
     ret
 .section .note.GNU-stack,"",%progbits
+
+.text
+.balign 4
+.global native_fault_probe
+native_fault_probe:
+    .inst 0

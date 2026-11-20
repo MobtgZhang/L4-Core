@@ -137,7 +137,7 @@ a64_enter:
     isb
     mov x0, #0xff
     msr mair_el1, x0
-    ldr x0, =0x200803519
+    ldr x0, =0x200803510
     msr tcr_el1, x0
     msr ttbr0_el1, x19
     msr ttbr1_el1, xzr
