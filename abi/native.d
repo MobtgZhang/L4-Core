@@ -50,8 +50,38 @@ enum Syscall : ulong
     ipcCall,
     ipcReply,
     capDerive,
-    capRevoke
+    capRevoke,
+    memoryReserve,
+    memoryRelease,
+    memoryProtect,
+    fileOpen,
+    fileRead,
+    fileWrite,
+    fileSeek,
+    fileClose,
+    fileCreate,
+    fileRemove,
+    deviceRead,
+    deviceWrite,
+    uname
 }
+
+/// Fixed native wire layout. Every field is an ASCII, NUL-terminated string.
+/// This follows the familiar uname field names without claiming a Linux ABI.
+struct UtsName
+{
+    char[65] sysname, nodename, release, version_, machine;
+}
+
+static assert(UtsName.sizeof == 325);
+
+/// Drivers are owned by the system service, independently of client lifetimes.
+enum ulong systemDeviceOwner = ulong.max;
+enum ulong consoleCapability = 0x1_0000_0002UL;
+
+/// Anonymous memory is readable, optionally writable, and never executable.
+enum MemoryAccess : uint { read = 1, write = 2, execute = 4 }
+enum FileMode : uint { read = 1, write = 2 }
 
 struct Message
 {
