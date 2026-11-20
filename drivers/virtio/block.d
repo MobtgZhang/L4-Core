@@ -6,6 +6,7 @@ import drivers.block.device;
 import drivers.pci.device;
 import drivers.virtio.queue : Descriptor, UsedElement;
 import kernel.memory.physical;
+import kernel.memory.device : retainDeviceWindow;
 import core.atomic : atomicFence, MemoryOrder;
 import core.volatile : volatileLoad, volatileStore;
 
@@ -64,6 +65,8 @@ struct VirtioBlock
     bool readOnly, failed;
     uint lastDeviceLength;
     ubyte lastDeviceStatus;
+    ushort lastUsedIndex;
+    uint lastDeviceId;
 
     private T load(T)(uint offset) @nogc nothrow
     {
@@ -217,6 +220,10 @@ struct VirtioBlock
             return Result.io;
         if (capacity == 0)
             return Result.invalid;
+        if (retainDeviceWindow(cast(ulong) common, commonBytes) != Result.ok
+                || retainDeviceWindow(cast(ulong) notify, 2) != Result.ok
+                || retainDeviceWindow(configuration, configBytes) != Result.ok)
+            return Result.exhausted;
         store!ubyte(Register.deviceStatus, acknowledged | driverPresent | featuresAccepted | driverReady); // DRIVER_OK: queue buffers are now owned jointly.
         return Result.ok;
     }
@@ -246,11 +253,12 @@ struct VirtioBlock
         volatileStore(notify, cast(ushort) 0);
 
         ulong started = readCounter();
-        ulong timeout = counterFrequency() * 2;
+        ulong timeout = counterFrequency() * 10;
         while (readCounter() - started < timeout)
         {
             ushort index = volatileLoad(used + 1);
             atomicFence!(MemoryOrder.acq)();
+            lastUsedIndex = index;
             if (index == consumed)
                 continue;
             auto element = (cast(UsedElement*)(used + 2)) + consumed % queueLength;
@@ -261,6 +269,7 @@ struct VirtioBlock
             completion.length = volatileLoad(&element.length);
             lastDeviceLength = completion.length;
             lastDeviceStatus = volatileLoad(status);
+            lastDeviceId = completion.id;
             if (cast(ushort)(index - consumed) != 1 || completion.id != 0
                     || completion.length != (write_ ? 1 : 513) || volatileLoad(status) != 0)
             {

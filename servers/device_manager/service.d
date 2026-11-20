@@ -48,10 +48,15 @@ struct DeviceManager
         foreach (ref d; devices)
             if (d.id == id && d.state != DriverState.absent)
                 return Result.busy;
-        foreach (r; resources)
+        foreach (index, r; resources)
         {
             if (!r.length || r.base > ulong.max - r.length)
                 return Result.invalid;
+            // A malformed driver's own claims must not overlap either.
+            foreach (other; resources[0 .. index])
+                if (other.kind == r.kind && other.base < r.base + r.length
+                        && r.base < other.base + other.length)
+                    return Result.busy;
             foreach (ref d; devices)
                 if (d.state != DriverState.absent)
                     foreach (other; d.resources[0 .. d.resourceCount])
@@ -91,6 +96,30 @@ struct DeviceManager
         return Result.notFound;
     }
 
+    Result stateOf(uint id, out DriverState state) @nogc nothrow
+    {
+        state = DriverState.absent;
+        foreach (ref d; devices)
+            if (d.id == id)
+            {
+                state = d.state;
+                return Result.ok;
+            }
+        return Result.notFound;
+    }
+
+    Result ownerOf(uint id, out ulong owner) @nogc nothrow
+    {
+        owner = 0;
+        foreach (ref d; devices)
+            if (d.id == id)
+            {
+                owner = d.owner;
+                return Result.ok;
+            }
+        return Result.notFound;
+    }
+
     Result stop(uint id, ulong owner, bool failed = false) @nogc nothrow
     {
         foreach (ref d; devices)
@@ -105,6 +134,33 @@ struct DeviceManager
         return Result.notFound;
     }
 
+    Result unregister(uint id) @nogc nothrow
+    {
+        foreach (ref device; devices)
+            if (device.id == id)
+            {
+                if (device.state == DriverState.running || device.owner)
+                    return Result.busy;
+                // The owner must quiesce DMA/IRQs before stopping a driver.
+                // Resource claims remain reserved until this explicit removal.
+                device = Device.init;
+                return Result.ok;
+            }
+        return Result.notFound;
+    }
+
+    void stopOwner(ulong owner) @nogc nothrow
+    {
+        if (!owner)
+            return;
+        foreach (ref device; devices)
+            if (device.owner == owner)
+            {
+                device.owner = 0;
+                device.state = DriverState.stopped;
+            }
+    }
+
     Result write(uint id, ulong owner, ulong offset, const(ubyte)[] data, out size_t count) @nogc nothrow
     {
         count = 0;
@@ -113,7 +169,14 @@ struct DeviceManager
             {
                 if (!owner || d.owner != owner || d.state != DriverState.running)
                     return Result.denied;
-                return d.write is null ? Result.unsupported : d.write(d.context, offset, data, count);
+                auto result = d.write is null ? Result.unsupported : d.write(d.context, offset, data, count);
+                if (count > data.length)
+                {
+                    count = 0;
+                    stop(id, owner, true);
+                    return Result.io;
+                }
+                return result;
             }
         return Result.notFound;
     }
@@ -126,7 +189,14 @@ struct DeviceManager
             {
                 if (!owner || d.owner != owner || d.state != DriverState.running)
                     return Result.denied;
-                return d.read is null ? Result.unsupported : d.read(d.context, offset, data, count);
+                auto result = d.read is null ? Result.unsupported : d.read(d.context, offset, data, count);
+                if (count > data.length)
+                {
+                    count = 0;
+                    stop(id, owner, true);
+                    return Result.io;
+                }
+                return result;
             }
         return Result.notFound;
     }

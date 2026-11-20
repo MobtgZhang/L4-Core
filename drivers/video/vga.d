@@ -15,7 +15,8 @@ import core.volatile : volatileLoad, volatileStore;
  *
  * The register layout is a device property shared across CPU architectures.
  * PCI configuration access and board addressing remain behind arch.io.
- * Drawing currently runs during bootstrap, before per-task MMU replacement.
+ * The kernel retains the framebuffer mapping before per-task MMU replacement.
+ * Console writes are serialized on the boot CPU.
  */
 struct VgaDisplay
 {
@@ -39,6 +40,57 @@ struct VgaDisplay
     private ushort* registers;
     Framebuffer screen;
     ulong physicalAddress;
+    private uint consoleColumn, consoleRow;
+    private enum uint consoleColumns = 58;
+    private enum uint consoleRows = 5;
+    private char[consoleColumns][consoleRows] consoleLines;
+
+    /// A small native console below the boot diagnostics. Keep the last five
+    /// lines, wrap at glyph boundaries, and support form-feed to clear the view.
+    void writeConsole(const(ubyte)[] bytes) @nogc nothrow
+    {
+        if (!screen.ready())
+            return;
+        foreach (character; bytes)
+        {
+            if (character == '\f')
+            {
+                foreach (ref row; consoleLines)
+                    row[] = 0;
+                consoleColumn = consoleRow = 0;
+                continue;
+            }
+            if (character == '\r')
+            {
+                consoleColumn = 0;
+                continue;
+            }
+            if (character != '\n' && (character < 32 || character > 126))
+                continue;
+            if (character == '\n' || consoleColumn == consoleColumns)
+            {
+                consoleColumn = 0;
+                if (++consoleRow == consoleRows)
+                {
+                    foreach (i; 1 .. consoleRows)
+                        consoleLines[i - 1] = consoleLines[i];
+                    consoleLines[consoleRows - 1][] = 0;
+                    --consoleRow;
+                }
+                if (character == '\n')
+                    continue;
+            }
+            consoleLines[consoleRow][consoleColumn++] = cast(char) character;
+        }
+        screen.rectangle(48, 548, 928, 192, 0x101820);
+        foreach (i, ref row; consoleLines)
+        {
+            size_t length;
+            while (length < row.length && row[length])
+                ++length;
+            screen.text(48, 548 + cast(uint) i * 36, row[0 .. length], 0xd5e3eb);
+        }
+    }
 
     private void set(ushort index, ushort value) @nogc nothrow
     {
