@@ -254,7 +254,8 @@ extern (C) ulong efi_main(void* handle, SystemTable* table)
     info.kernelSize = plan.end - plan.base;
     info.reservedBase = arena;
     info.reservedSize = 1024 * 1024;
-    status = prepareHandoff(system.boot.f[BootService.allocatePages], info);
+    status = prepareHandoff(system.boot.f[BootService.allocatePages], info,
+            system.boot.f[BootService.locateProtocol]);
     if (status)
         return fail("Architecture handoff resources", status);
     info.memoryMap = arena + 256 * 1024;

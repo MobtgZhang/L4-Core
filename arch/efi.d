@@ -20,7 +20,7 @@ else
 }
 
 // Allocate architecture-owned handoff resources before the final firmware map.
-ulong prepareHandoff(void* allocatePages, BootInfo* info) @nogc nothrow
+ulong prepareHandoff(void* allocatePages, BootInfo* info, void* locateProtocol) @nogc nothrow
 {
     version (X86_64)
     {
@@ -29,6 +29,28 @@ ulong prepareHandoff(void* allocatePages, BootInfo* info) @nogc nothrow
         if (status)
             return status;
         info.apTrampoline = lowPage;
+    }
+    else version (RISCV64)
+    {
+        import boot.uefi.protocol : Guid, unsupported;
+
+        // OpenSBI may choose any hart to boot UEFI. Read the mandatory RISC-V
+        // boot protocol rather than treating hart 0 as the current processor.
+        // Layout: edk2 UefiCpuPkg/Include/Protocol/RiscVBootProtocol.h.
+        struct RiscvBootProtocol
+        {
+            ulong revision;
+            void* getBootHartId;
+        }
+        auto guid = Guid(0xccd15fec, 0x6f73, 0x4eec,
+                [0x83, 0x95, 0x3e, 0x69, 0xe4, 0xb9, 0x40, 0xbf]);
+        RiscvBootProtocol* protocol;
+        auto status = call(locateProtocol, cast(ulong) &guid, 0, cast(ulong) &protocol);
+        if (status)
+            return status;
+        if (protocol is null || protocol.revision < 0x10000 || protocol.getBootHartId is null)
+            return unsupported;
+        return call(protocol.getBootHartId, cast(ulong) protocol, cast(ulong) &info.bootCpu);
     }
     return 0;
 }
