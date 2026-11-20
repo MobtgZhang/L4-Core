@@ -24,4 +24,8 @@ arch_test_exit:
     li t1, 0x5555
     sw t1, 0(t0)
     j arch_halt
+.global cpu_relax
+cpu_relax:
+    nop
+    ret
 .section .note.GNU-stack,"",@progbits

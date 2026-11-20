@@ -18,3 +18,9 @@ native_invoke:
     sd a2, 0(a5)
     ret
 .section .note.GNU-stack,"",@progbits
+
+.text
+.balign 4
+.global native_fault_probe
+native_fault_probe:
+    .word 0
