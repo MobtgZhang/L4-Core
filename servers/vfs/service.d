@@ -2,6 +2,7 @@ module servers.vfs.service;
 import abi.native;
 import drivers.block.device : BlockDevice;
 import servers.vfs.disk;
+import servers.storage.partition : Partition;
 
 enum NodeKind : ubyte
 {
@@ -22,23 +23,182 @@ struct Node
 
 struct Vfs
 {
+    private struct Mount
+    {
+        char[128] path;
+        uint length;
+        bool memory;
+        DiskFilesystem disk;
+    }
+
     private DiskFilesystem root;
+    private Mount[8] mounts;
     Node[64] nodes;
     bool initialized;
-    /// Switch / to a verified EXT4 volume. Bootstrap initrd files are discarded
-    /// only after successful mount, so a failed transition preserves recovery data.
+    uint openHandles;
+    /// Switch / to a verified clean EXT2/3/4 volume. Bootstrap initrd files are
+    /// discarded only after successful mount, so a failed transition preserves
+    /// recovery data. The default root image remains EXT4.
+    private Result installRoot(DiskFilesystem candidate) @nogc nothrow
+    {
+        if (candidate.kind != FilesystemKind.ext2 && candidate.kind != FilesystemKind.ext3
+                && candidate.kind != FilesystemKind.ext4)
+            return Result.unsupported;
+        root = candidate;
+        mounts[] = Mount.init;
+        nodes[] = Node.init;
+        initialize();
+        return Result.ok;
+    }
+
     Result mountRoot(BlockDevice device) @nogc nothrow
     {
+        if (openHandles)
+            return Result.busy;
         DiskFilesystem candidate;
         auto result = candidate.mount(device);
         if (result != Result.ok)
             return result;
-        if (candidate.kind != FilesystemKind.ext4)
-            return Result.unsupported;
-        root = candidate;
-        nodes[] = Node.init;
-        initialize();
+        return installRoot(candidate);
+    }
+
+    /// Install a discovered partition as / without silently scanning another
+    /// partition. The caller supplies the exact MBR/GPT range from the table.
+    Result mountRootPartition(BlockDevice device, Partition partition) @nogc nothrow
+    {
+        if (openHandles)
+            return Result.busy;
+        if (!partition.sectors)
+            return Result.invalid;
+        DiskFilesystem candidate;
+        auto result = candidate.mount(device, partition.first, partition.sectors);
+        if (result != Result.ok)
+            return result;
+        return installRoot(candidate);
+    }
+
+    /// Longest component-prefix routing; /disk never captures /diskette.
+    private DiskFilesystem* filesystemFor(const(char)[] path, out const(char)[] relative) @nogc nothrow
+    {
+        Mount* selected;
+        foreach (ref mount; mounts)
+            if (mount.length && path.length >= mount.length
+                    && path[0 .. mount.length] == mount.path[0 .. mount.length]
+                    && (path.length == mount.length || path[mount.length] == '/')
+                    && (selected is null || mount.length > selected.length))
+                selected = &mount;
+        relative = path;
+        if (selected is null)
+            return root.kind == FilesystemKind.none ? null : &root;
+        if (selected.memory)
+            return null;
+        relative = path.length == selected.length ? "/" : path[selected.length .. $];
+        return &selected.disk;
+    }
+
+    private Result mountSlot(const(char)[] path, out Mount* slot) @nogc nothrow
+    {
+        slot = null;
+        if (!initialized || !validPath(path) || path == "/")
+            return Result.invalid;
+        if (openHandles)
+            return Result.busy;
+        // Bootstrap mount points are new names beneath an existing RAM
+        // directory (including /). Never duplicate or hide an owned RAM node.
+        if (find(path) >= 0)
+            return Result.busy;
+        size_t slash = path.length - 1;
+        while (slash && path[slash] != '/')
+            --slash;
+        int parent = find(path[0 .. slash ? slash : 1]);
+        if (parent < 0 || nodes[parent].kind != NodeKind.directory)
+            return Result.notFound;
+        foreach (ref mount; mounts)
+        {
+            if (mount.length == path.length && mount.path[0 .. mount.length] == path)
+                return Result.busy;
+            if (!mount.length)
+                slot = &mount;
+        }
+        // Attaching over live RAM nodes would make their ownership ambiguous.
+        foreach (ref node; nodes)
+            if (node.kind != NodeKind.unused && node.pathLength > path.length
+                    && node.path[0 .. path.length] == path && node.path[path.length] == '/')
+                return Result.busy;
+        return slot is null ? Result.exhausted : Result.ok;
+    }
+
+    Result mountMemory(const(char)[] path) @nogc nothrow
+    {
+        Mount* slot;
+        auto result = mountSlot(path, slot);
+        if (result != Result.ok)
+            return result;
+        foreach (ref node; nodes)
+            if (node.kind == NodeKind.unused)
+            {
+                foreach (i, character; path)
+                    node.path[i] = character;
+                node.pathLength = cast(uint) path.length;
+                node.kind = NodeKind.directory;
+                foreach (i, character; path)
+                    slot.path[i] = character;
+                slot.length = cast(uint) path.length;
+                slot.memory = true;
+                return Result.ok;
+            }
+        return Result.exhausted;
+    }
+
+    Result mountDisk(const(char)[] path, BlockDevice device, ulong first = 0, ulong sectors = 0) @nogc nothrow
+    {
+        Mount* slot;
+        auto result = mountSlot(path, slot);
+        if (result != Result.ok)
+            return result;
+        DiskFilesystem candidate;
+        result = candidate.mount(device, first, sectors);
+        if (result != Result.ok)
+            return result;
+        slot.disk = candidate;
+        foreach (i, character; path)
+                    slot.path[i] = character;
+        slot.length = cast(uint) path.length;
         return Result.ok;
+    }
+
+    /** Mount an explicitly selected MBR/GPT partition. Discovery and format
+     * detection remain separate so a corrupt table cannot silently mount a
+     * different range. */
+    Result mountPartition(const(char)[] path, BlockDevice device, Partition partition) @nogc nothrow
+    {
+        if (!partition.sectors)
+            return Result.invalid;
+        return mountDisk(path, device, partition.first, partition.sectors);
+    }
+
+    Result unmount(const(char)[] path) @nogc nothrow
+    {
+        if (!validPath(path) || path == "/")
+            return Result.invalid;
+        if (openHandles)
+            return Result.busy;
+        foreach (mount; mounts)
+            if (mount.length > path.length && mount.path[0 .. path.length] == path
+                    && mount.path[path.length] == '/')
+                return Result.busy;
+        foreach (ref mount; mounts)
+            if (mount.length == path.length && mount.path[0 .. mount.length] == path)
+            {
+                foreach (ref node; nodes)
+                    if (node.kind != NodeKind.unused && node.pathLength >= path.length
+                            && node.path[0 .. path.length] == path
+                            && (node.pathLength == path.length || node.path[path.length] == '/'))
+                        node = Node.init;
+                mount = Mount.init;
+                return Result.ok;
+            }
+        return Result.notFound;
     }
     void initialize() @nogc nothrow
     {
@@ -82,9 +242,10 @@ struct Vfs
 
     Result create(scope const(char)[] path, NodeKind kind, bool readOnly = false) @nogc nothrow
     {
-        if (!initialized || !validPath(path) || kind == NodeKind.unused)
+        if (!initialized || !validPath(path) || (kind != NodeKind.file && kind != NodeKind.directory))
             return Result.invalid;
-        if (root.kind != FilesystemKind.none)
+        const(char)[] relative;
+        if (filesystemFor(path, relative) !is null)
             return Result.unsupported;
         if (find(path) >= 0)
             return Result.busy;
@@ -113,9 +274,13 @@ struct Vfs
         size = 0;
         if (!validPath(path))
             return Result.invalid;
+        const(char)[] relative;
+        auto disk = filesystemFor(path, relative);
+        if (disk !is null)
+            return disk.read(relative, offset, output, size);
         int i = find(path);
         if (i < 0)
-            return root.kind == FilesystemKind.none ? Result.notFound : root.read(path, offset, output, size);
+            return Result.notFound;
         if (nodes[i].kind != NodeKind.file)
             return Result.invalid;
         if (offset >= nodes[i].length)
@@ -133,7 +298,8 @@ struct Vfs
         size = 0;
         if (!validPath(path))
             return Result.invalid;
-        if (root.kind != FilesystemKind.none)
+        const(char)[] relative;
+        if (filesystemFor(path, relative) !is null)
             return Result.unsupported;
         int i = find(path);
         if (i < 0)
@@ -159,8 +325,12 @@ struct Vfs
     {
         if (!validPath(path) || path == "/")
             return Result.invalid;
-        if (root.kind != FilesystemKind.none)
+        const(char)[] relative;
+        if (filesystemFor(path, relative) !is null)
             return Result.unsupported;
+        foreach (mount; mounts)
+            if (mount.length == path.length && mount.path[0 .. mount.length] == path)
+                return Result.busy;
         int i = find(path);
         if (i < 0)
             return Result.notFound;
