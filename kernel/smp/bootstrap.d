@@ -3,6 +3,7 @@ import abi.bootinfo;
 import abi.native;
 import kernel.memory.physical;
 import kernel.smp.manager;
+import kernel.smp.work : workers;
 import arch.firmware.topology;
 import drivers.uart.console;
 import kernel.main : panic;
@@ -34,7 +35,7 @@ struct Bootstrap
     void acknowledge(uint index) @nogc nothrow
     {
         work();
-        if (manager.acknowledge(index) == Result.ok)
+        if (workers.activate(index) == Result.ok && manager.acknowledge(index) == Result.ok)
             atomicStore(completed, 1U);
     }
 

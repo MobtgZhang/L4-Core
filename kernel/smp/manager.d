@@ -1,22 +1,7 @@
 module kernel.smp.manager;
 import abi.native;
 import core.atomic : atomicLoad, atomicStore, cas, MemoryOrder;
-
-struct SpinLock
-{
-    shared uint word;
-    void lock() @nogc nothrow
-    {
-        while (!cas(&word, 0U, 1U))
-        {
-        }
-    }
-
-    void unlock() @nogc nothrow
-    {
-        atomicStore!(MemoryOrder.rel)(word, 0U);
-    }
-}
+public import kernel.sync : SpinLock;
 
 enum CpuState : uint
 {
