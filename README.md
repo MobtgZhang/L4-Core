@@ -1,42 +1,72 @@
 # L4-Core
 
-使用 D / LDC BetterC 实现的多架构微内核开发项目，设计依据见
-[L4-system.md](reports/L4-system.md)。原生内核 ABI 独立于 L4Re；当前尚未实现
-完整 L4Re 兼容层，也不等同于上游 l4re-core 的完整 D 移植。
+A multi-architecture microkernel development project written in D with LDC
+BetterC, targeting **x86-64, AArch64, RISC-V64, and LoongArch64**. The native
+kernel ABI is independent of [L4Re](https://github.com/l4re/l4re-core).
+This is a working development prototype, not a complete L4Re port.
 
-当前 QEMU 参考平台覆盖 x86-64、AArch64、RISC-V64、LoongArch64，包含：
+## Four-architecture uname results
 
-- UEFI PE/COFF 加载器、GOP 图形启动菜单、ELF 校验和 BootInfo 交接。
-- `ExitBootServices()` 后独立编程 QEMU Standard VGA，使用内核字体绘制启动界面。
-- 物理页分配、架构页表、两个隔离的 D 用户任务、系统调用和定时器抢占。
-- Capability、同步 IPC call/reply、超时和撤销的基础实现及测试。
-- 固件 CPU 拓扑解析、辅助 CPU 启动及共享锁压力测试。
-- Initrd / 内存 VFS、VirtIO PCI 块设备，以及 FAT16、FAT32、NTFS、EXT2/3/4 只读文件读取。
-- 默认 EXT4 根文件系统，安装 Sarasa、Iosevka、IBM Plex、Recursive 四套字体；早期控制台
-  使用 Sarasa Mono SC 字模，保留大小写。
+These are unedited captures of QEMU's native VGA display after UEFI Boot Services
+have exited. The bootstrap user program calls the native `uname` syscall and
+prints `uname -a` through the managed console. This diagnostic runs automatically;
+the `$` prompt labels the command and does not imply an interactive shell.
 
-这些功能属于开发原型。VFS 和设备管理目前在内核初始化期间运行，尚未完成独立
-用户态服务部署；当前没有完整 Pager、Root Server、通用驱动生态或 L4Re API。
+<table>
+  <tr>
+    <td align="center" width="50%"><strong>x86-64</strong><br><img src="assets/uname-x86_64.png" alt="x86-64 native VGA console showing uname -a" width="512"></td>
+    <td align="center" width="50%"><strong>AArch64</strong><br><img src="assets/uname-aarch64.png" alt="AArch64 native VGA console showing uname -a" width="512"></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><strong>RISC-V64</strong><br><img src="assets/uname-riscv64.png" alt="RISC-V64 native VGA console showing uname -a" width="512"></td>
+    <td align="center" width="50%"><strong>LoongArch64</strong><br><img src="assets/uname-loongarch64.png" alt="LoongArch64 native VGA console showing uname -a" width="512"></td>
+  </tr>
+</table>
 
-## 构建与验证
+The reported identity is `L4-Core l4-core 0.1.0-dev SMP BetterC <machine>`.
+The four PNGs are intentional documentation assets. Build images, font binaries,
+logs, temporary scripts, and design reports are excluded from publication.
 
-依赖 LDC、四架构 GNU binutils、QEMU、EDK2 固件、Python 3、dosfstools 和
-mtools；EXT4 镜像需要 e2fsprogs，字体下载/解包需要 curl 和 7z，字模生成需要
-Python Pillow/FreeType。字模和截图参考数据自动生成到 `build/generated/`，不提交生成文件。
-完整文件系统测试还需要 ntfs-3g 的 `mkfs.ntfs`、`ntfscp`。
-平台设置及固件路径统一放在 [arch/targets.json](arch/targets.json)。
-当前验证环境使用 LDC 1.43.0、GNU binutils 2.46、QEMU 10.2.1；每次构建将
-编译器版本和产物 SHA-256 保存到 `build/<arch>/manifest.json`。
+## Implemented features
 
-在仓库根目录直接打开 UEFI 图形启动菜单：
+- UEFI PE/COFF loader, GOP graphical boot menu, ELF validation, and BootInfo handoff.
+- Native QEMU Standard VGA programming after `ExitBootServices()`, with a
+  case-preserving Sarasa Mono SC console and mirrored user output.
+- Physical page allocation, architecture page tables, demand paging, checked
+  cross-page copies, anonymous memory protection, and exit reclamation.
+- Two isolated D user tasks, native syscalls, timer preemption, user exception
+  containment, and IPC deadlines that progress while all tasks are blocked.
+- Capability rights, synchronous IPC call/reply, cancellation, and revocation.
+- Firmware CPU topology discovery, auxiliary CPU startup, shared locks, and
+  persistent AP work queues with generation-tagged completion tickets.
+- Bounded process and job lifecycle models, owner-checked mutexes, exit codes,
+  and wait/reap bookkeeping. Dynamic process creation is not yet connected.
+- Initrd and RAM VFS, component-prefix mount routing, owner-bound file handles,
+  exit cleanup, and writable `/tmp` files.
+- Managed VirtIO PCI block IO, bounded MBR/GPT partition discovery and explicit
+  partition mounts, and read-only FAT16, FAT32, NTFS, EXT2, EXT3, and EXT4 readers.
+- Default EXT4 root with Sarasa, Iosevka, IBM Plex, and Recursive fonts installed.
+- Native `uname` identity returned through checked user-memory copies.
+
+VFS and device services currently run inside the kernel. User tasks execute on
+the boot CPU; auxiliary CPUs execute independent kernel jobs. General dynamic
+ELF process creation, cross-core user scheduling, TLB shootdown, a user-space
+pager/root server, disk filesystem writes, journal replay, and L4Re compatibility
+remain unimplemented. See [runtime management](docs/runtime-management.md) for
+resource limits and concurrency rules.
+
+## Build and run
+
+Run this from the repository root to build x86-64 and open its UEFI menu:
 
 ```sh
 make run
 ```
 
-该命令先构建 x86-64，再以 GTK 窗口启动 QEMU，串口输出保留在终端。
-关闭窗口即可退出；内核测试结束后窗口仍保留，方便查看最终画面。
-首次构建会下载固定版本的字体。可选择其它架构、CPU 数量或显示后端：
+The default display backend is GTK. QEMU serial output stays in the terminal,
+and the window remains open after the test kernel finishes. Close it to exit.
+The first build downloads pinned font releases. Select another architecture,
+CPU count, or display backend with:
 
 ```sh
 make run ARCH=aarch64
@@ -46,46 +76,87 @@ make run CPUS=4 QEMU_DISPLAY=sdl
 make help
 ```
 
-`QEMU_DISPLAY` 与桌面会话的 `DISPLAY` 环境变量分开设置。
-运行时临时文件默认存放在 `build/tmp/`，可通过 `QEMU_TMPDIR` 调整。
-`make` / `make build` 构建默认架构，`make build-all` 构建四架构；
-`make test`、`make test-fs` 和 `make check ARCH=all` 分别执行下面的对应验证：
+Menu keys: `1` or Enter boots; `2` enables diagnostics and boots; `3` opens the
+firmware memory map; `4` or Escape returns to firmware. The default boot timeout
+is three seconds. Press any key to leave the memory-map view.
+
+Dependencies:
+
+- LDC and GNU binutils cross tools for all four architectures.
+- QEMU with the corresponding system emulators and EDK2 UEFI firmware.
+- Python 3, dosfstools, mtools, and e2fsprogs.
+- curl, 7z, and Python Pillow/FreeType for pinned fonts and glyph generation.
+- ntfs-3g tools (`mkfs.ntfs` and `ntfscp`) for the complete filesystem test suite.
+
+The validation environment uses LDC 1.43.0, GNU binutils 2.46, and QEMU 10.2.1.
+Board, toolchain, and firmware settings live in [arch/targets.json](arch/targets.json).
+Override firmware paths with `UEFI_CODE_<ARCH>` and `UEFI_VARS_<ARCH>`, using an
+uppercase architecture name, such as `UEFI_CODE_AARCH64`.
+
+`QEMU_DISPLAY` is separate from the desktop's `DISPLAY` environment variable.
+Temporary QEMU files default to `build/tmp/`; override `QEMU_TMPDIR` when needed.
+
+## Verification
 
 ```sh
-python3 tools/test.py
-python3 tools/test_filesystems.py
-python3 tools/build.py all
-python3 tools/qemu.py all --screenshots --exercise-menu
+make test                       # Hosted contracts and concurrent lock stress
+make test-fs                    # Real mkfs fixtures and malformed disk metadata
+make build-all                  # Build and check all four EFI/kernel images
+make check ARCH=all CPUS=4       # UEFI, VGA pixels, user tasks, IO, and AP work
+make check ARCH=all CPUS=1       # Single-CPU path
 ```
 
-四架构测试均使用真实 UEFI 固件和 FAT ESP，要求串口出现 `BOOT TEST PASS`，
-同时验证 GOP 菜单、内核 VGA 画面中的颜色与字形像素。超时视为失败。
-结果保存在 `build/<arch>/qemu-result.json`、`qemu.log`、`gop-menu.png`
-和 `kernel-vga.png`。菜单交互测试另保存 `firmware-memory-map.png`。
-启动介质是 FAT32 `build/<arch>/esp.img`，EFI 和内核位于对应 `esp/`；
-系统根盘为 `build/<arch>/rootfs.ext4`，测试运行时复制成可丢弃的 `data.img`。
-固件先读取 ESP；内核退出 Boot Services 后通过 VirtIO 驱动挂载 EXT4 根目录。
-这里的默认 EXT4 指系统根文件系统。
+QEMU checks require `BOOT TEST PASS`, architecture-specific `uname` output,
+actual user demand faults, memory ownership and reclamation, file/device IO,
+IPC timeouts, and exception containment. Multi-CPU runs also require concurrent
+AP job completion. Screenshot checks validate the GOP menu, native VGA colors,
+and Sarasa glyph pixels, including the `uname` result. Timeouts fail the test.
 
-单独运行某架构并显示窗口：
+Results are written to `build/<arch>/qemu-result.json` and `qemu.log`; screenshots
+are `gop-menu.png`, `firmware-memory-map.png`, and `kernel-vga.png`. To refresh
+the four documentation screenshots after a successful run:
 
 ```sh
-python3 tools/qemu.py x86_64 --interactive --display gtk
+make check ARCH=all CPUS=4
+for arch in x86_64 aarch64 riscv64 loongarch64; do
+    cp "build/$arch/kernel-vga.png" "assets/uname-$arch.png"
+done
 ```
 
-启动菜单按 `1` 或回车启动，按 `2` 设置诊断标志后启动，按 `3` 查看内存映射，
-按 `4` 或 Escape 返回固件；默认三秒启动。内存映射页按任意键返回。
-这是测试内核，完成测试后停机或退出 QEMU。
+The FAT32 ESP contains the EFI loader, kernel, and initrd. After leaving firmware,
+the kernel mounts the separate EXT4 root through VirtIO. EXT4 is the default
+system root filesystem; UEFI still reads the FAT ESP. Tests use a disposable
+copy of the root disk and restore scratch sectors after block-write checks.
+Build manifests record compiler versions and SHA-256 hashes under `build/`.
 
-## 代码组织
+## Source layout
 
-CPU 指令、特权级、页表、中断、SMP 启动、平台地址和固件差异放在 `arch/`；
-架构选择接口也位于此目录。`boot/` 负责加载协议，`abi/` 负责公共布局，
-`kernel/` 负责内核机制，`drivers/` 放设备协议与驱动，`servers/` 放服务逻辑。
-设备寄存器布局归设备驱动所有，例如 PCI Standard VGA 的 BAR2 MMIO 布局可以
-跨架构共享；CPU 的 PCI 配置访问机制由 `arch/io.d` 提供。
+CPU instructions, privilege levels, page tables, interrupts, SMP startup,
+platform addresses, and firmware differences belong in `arch/`. Architecture
+selection interfaces also live there. Shared allocation, scheduling, capability,
+IPC, and ownership policy belongs in `kernel/`; device protocols in `drivers/`;
+service logic in `servers/`; public layouts in `abi/`; loading code in `boot/`.
+PCI register layouts are device properties shared by all architectures; CPU PCI
+configuration access stays behind `arch/io.d`.
 
-显示接管的具体约束、故障修复及测试方法见
-[boot-display.md](docs/boot-display.md)。文件系统格式、只读范围和根盘布局见
-[filesystems.md](docs/filesystems.md)，字体来源和字模生成方法见
-[字体说明](assets/fonts/README.md)。
+Further documentation:
+
+- [Display ownership and native VGA](docs/boot-display.md)
+- [Filesystem formats, partition mounts, and read-only limits](docs/filesystems.md)
+- [Native syscall ABI](docs/native-abi.md)
+- [Runtime management and current limits](docs/runtime-management.md)
+- [Font sources, licenses, and reproducible glyph generation](assets/fonts/README.md)
+
+## Local commit plan
+
+The local, ignored `push.sh` previews multiple English commit messages with an
+explicit per-file feature description:
+
+```sh
+bash push.sh --preview
+```
+
+`bash push.sh --commit` creates local commits using the operator's existing Git
+identity. It does not push, override authors, or add co-author trailers. Its
+allowlist excludes `reports/`, build outputs, font binaries, unrelated files,
+and the helper itself. Upload reviewed commits manually.

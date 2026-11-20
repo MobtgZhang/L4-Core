@@ -7,10 +7,11 @@
 读取这些文件，显示 GOP 菜单，然后调用 `ExitBootServices()` 进入内核。
 
 第二块是默认 EXT4 根盘。内核通过原生 VirtIO 块驱动读取它，再调用
-`Vfs.mountRoot()` 将 `/` 切换到 EXT4。切换成功后释放原有 initrd VFS 节点的逻辑内容，
-文件按请求直接从磁盘读取；每个文件不再受内存 VFS 的 2048 字节容量限制。
-挂载失败保留前一个根目录。当前挂载验证超级块、格式特性和几何范围；文件与目录
-元数据在访问时进一步检查。没有实现固件直接从 EXT4 加载 EFI 程序。
+`Vfs.mountRoot()` 将 `/` 切换到已校验的干净 EXT2/3/4 卷；参考镜像使用 EXT4。
+切换成功后释放原有 initrd VFS 节点的逻辑内容，文件按请求直接从磁盘读取；每个文件
+不再受内存 VFS 的 2048 字节容量限制。挂载失败保留前一个根目录。当前挂载验证超级块、
+格式特性和几何范围；文件与目录元数据在访问时进一步检查。没有实现固件直接从 EXT
+加载 EFI 程序。
 
 `tools/rootfs.py` 使用标准 `mkfs.ext4` 创建 128 MiB、4 KiB 块的根盘，并以
 `e2fsck -f -n` 检查。保留 extent、64bit 和 metadata_csum 等默认特性。
@@ -59,8 +60,14 @@ EXT 符号链接尚不跟随，目录查找为线性扫描，单目录最多遍�
 `servers/vfs/volume.d` 提供有界的分区字节视图和显式小端解码，文件系统解析不依赖
 主机结构体对齐。`disk.d` 探测格式并派发至 `fat16.d`、`fat32.d`、`ntfs.d` 和 `ext.d`。
 
-`DiskFilesystem.mount(device, firstSector, sectorCount)` 可读取显式选择的分区，
-尚不自动扫描 GPT/MBR。`Vfs.mountRoot(device)` 当前只接受整盘 EXT4 作为默认根盘。
+`servers/storage/partition.d` 提供有界 MBR/GPT 分区发现：校验扇区范围、重叠和
+表几何，但不验证 GPT 条目 CRC、备份表或保护性 MBR。发现与格式探测分离，
+`DiskFilesystem.mount(device, firstSector, sectorCount)` 读取显式选择的分区；
+`Vfs.mountPartition(path, device, partition)` 将发现结果交给同一挂载路径。
+`Vfs.mountRoot(device)` 接受整盘 EXT2/3/4 作为根盘，参考镜像使用 EXT4；
+`Vfs.mountRootPartition(device, partition)` 接受显式选择的 EXT2/3/4 分区。
+`Vfs.mountPartition(path, device, partition)` 可把 FAT16/FAT32/NTFS/EXT2/3/4
+分区挂载到目录，尚不自动扫描根盘分区或按格式选择分区。
 服务逻辑放在 `servers/`，但目前在内核启动阶段执行，尚未迁移至独立用户态进程。
 进入任务页表后，长期驱动 MMIO/DMA 映射和用户态存储服务仍待实现。
 
@@ -74,7 +81,8 @@ python3 tools/qemu.py all --screenshots --exercise-menu
 ```
 
 主机测试使用真实 mkfs 工具生成六种镜像，通过 D 读取器验证小文件、空文件、
-400123 字节跨块读取、EOF、路径校验和只读契约。EXT 镜像另验证嵌套目录、大小写和
+400123 字节跨块读取、EOF、路径校验和只读契约。运行时契约测试同时验证 MBR
+和 GPT 分区范围、重叠和越界拒绝。EXT 镜像另验证嵌套目录、大小写和
 稀疏边界，FAT32 验证嵌套目录，EXT4 验证 VFS 流式读取与失败挂载保留旧根。
 损坏镜像测试覆盖 FAT32 簇链与根目录范围、NTFS FILE/update-sequence、
 EXT 目录记录、inode 表范围、日志恢复标志和 CRC32C。文件系统测试产物位于
