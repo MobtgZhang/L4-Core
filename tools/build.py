@@ -16,7 +16,7 @@ from rootfs import build_rootfs
 from font_bitmap import FONT_MODULE, GENERATED, prepare as prepare_font
 
 COMMON = [str(p.relative_to(ROOT)) for folder in ('abi', 'kernel', 'servers', 'drivers') for p in sorted((ROOT/folder).rglob('*.d')) if p.name != 'main.d' and p != ROOT/'drivers/video/font.d']
-COMMON.append(str(FONT_MODULE.relative_to(ROOT)))
+COMMON += [str(FONT_MODULE.relative_to(ROOT)), 'runtime/memory.d']
 
 def run(args):
     subprocess.run([str(a) for a in args], cwd=ROOT, check=True)
@@ -36,7 +36,7 @@ def build(arch):
     out = ROOT/'build'/arch
     esp = out/'esp'
     (esp/'EFI'/'BOOT').mkdir(parents=True, exist_ok=True)
-    boot_sources = ['abi/bootinfo.d','abi/native.d','kernel/support.d','boot/common/elf.d','boot/uefi/protocol.d','boot/uefi/main.d','boot/uefi/graphics.d','drivers/video/framebuffer.d',str(FONT_MODULE.relative_to(ROOT)),'arch/efi.d', 'arch/uefi_video.d', 'arch/uefi_input.d']
+    boot_sources = ['runtime/memory.d', 'abi/bootinfo.d','abi/native.d','kernel/support.d','boot/common/elf.d','boot/uefi/protocol.d','boot/uefi/main.d','boot/uefi/graphics.d','drivers/video/framebuffer.d',str(FONT_MODULE.relative_to(ROOT)),'arch/efi.d', 'arch/uefi_video.d', 'arch/uefi_input.d']
     boot_sources += target.get('loader_sources', [])
     compile_d(arch, boot_sources, out/'loader.o', True)
     assembler = prefix+'-linux-gnu-as'
@@ -45,7 +45,7 @@ def build(arch):
     # Build the isolated test process as D code at its user virtual address.
     # The kernel embeds the resulting read-only pages, not architecture test code.
     user_base = int(target['user_base'], 0)
-    compile_d(arch, ['abi/native.d', 'runtime/native/syscall.d',
+    compile_d(arch, ['abi/native.d', 'runtime/memory.d', 'runtime/native/syscall.d',
                      'tests/userspace/main.d'], out/'user.o')
     run([assembler, *asflags, ROOT/'arch'/arch/'user.S', '-o', out/'user-entry.o'])
     user_script = out/'user.ld'
@@ -81,8 +81,8 @@ SECTIONS {
 ''')
     run([linker,'-shared','--no-dynamic-linker','-Bsymbolic','--no-relax','-z','max-page-size=4096','-T',loader_script,out/'boot.o',out/'loader.o','-o',out/'loader.elf'])
     convert(out/'loader.elf',esp/'EFI'/'BOOT'/bootname)
-    kernel_sources = COMMON + ['tests/contracts.d','tests/ipc.d','tests/fat16.d', 'tests/video.d', 'tests/storage.d', 'kernel/main.d', 'arch/platform.d', 'arch/io.d', 'arch/clock.d', 'arch/firmware/topology.d']
-    kernel_sources += ['arch/'+arch+'/machine.d', 'arch/'+arch+'/smp.d']
+    kernel_sources = COMMON + ['tests/contracts.d', 'tests/management.d','tests/runtime.d','tests/ipc.d','tests/fat16.d', 'tests/video.d', 'tests/storage.d', 'tests/smp.d', 'arch/cpu.d', 'kernel/main.d', 'arch/platform.d', 'arch/io.d', 'arch/clock.d', 'arch/firmware/topology.d']
+    kernel_sources += ['arch/'+arch+'/machine.d', 'arch/'+arch+'/memory.d', 'arch/'+arch+'/smp.d']
     compile_d(arch, kernel_sources, out/'kernel.o')
     objects = [out/'kernel.o']
     for name in target['kernel_assembly']:
