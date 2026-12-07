@@ -5,7 +5,6 @@ import abi.bootinfo;
 import abi.native;
 import arch.efi : prepareHandoff;
 import boot.uefi.graphics : GopMenu;
-import arch.uefi_video : prepareFirmwareVideo;
 import arch.uefi_input : readFirmwareKey;
 
 @nogc nothrow:
@@ -96,7 +95,6 @@ bool menu()
     print("\nD-L4 Native Microkernel -- UEFI\n");
     print("1. Boot system\n2. Boot with diagnostics\n3. Firmware memory map\n"
             ~ "4. Return to firmware\nBooting in 3 seconds; press 1-4.\n");
-    prepareFirmwareVideo(system);
     if (graphicsMenu.initialize(system) == Result.ok)
     {
         print("PASS UEFI GOP graphics menu initialized\n");
@@ -143,7 +141,10 @@ bool menu()
                 return true;
             }
             if (key.unicode == '4' || key.scan == 23)
+            {
+                print("Returning to UEFI firmware\n");
                 return false;
+            }
             if (key.unicode == '3')
             {
                 auto map = menuMemoryMap[];

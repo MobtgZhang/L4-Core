@@ -110,16 +110,15 @@ struct VgaDisplay
             if (pixels == 0 || control == 0 || (control & 1) != 0
                     || control > ulong.max - 4096)
                 return Result.invalid;
+            if (boot !is null && boot.framebuffer
+                    && (boot.framebuffer != pixels || boot.framebufferSize < 1024 * 768 * 4))
+                continue;
             // Command only: never echo PCI Status write-one-to-clear bits.
             pciWrite(functionId, 4, (device.read(4) & 0xffff) | 2);
             registers = cast(ushort*)(control + dispiWindow);
             ushort identity = volatileLoad(registers + idRegister);
             if (identity < 0xb0c0 || identity > 0xb0c5)
                 return Result.unsupported;
-            // Confirm the selected device is the display handed off by GOP.
-            // Firmware may report a smaller active range than the full VGA BAR.
-            if (boot !is null && (boot.framebuffer != pixels || boot.framebufferSize < 1024 * 768 * 4))
-                return Result.denied;
             set(enable, 0);
             set(xResolution, 1024);
             set(yResolution, 768);
@@ -151,14 +150,14 @@ struct VgaDisplay
         return Result.notFound;
     }
 
-    Result showBoot() @nogc nothrow
+    Result showBoot(bool firmwareFramebuffer = false) @nogc nothrow
     {
         if (!screen.ready())
             return Result.invalid;
         screen.clear(0x101820);
         screen.rectangle(0, 0, screen.width, 8, 0x38b6a4);
         screen.text(48, 48, "D-L4 Kernel", 0xffffff, 3);
-        screen.text(48, 108, "Native VGA driver active", 0x38b6a4);
+        screen.text(48, 108, firmwareFramebuffer ? "UEFI framebuffer active" : "Native VGA driver active", 0x38b6a4);
         screen.text(48, 156, "UEFI Boot Services have exited", 0x8ba5b7);
         screen.text(48, 228, "Initializing memory, storage and SMP", 0xd5e3eb);
         screen.text(48, 276, "Starting isolated D user tasks", 0xd5e3eb);

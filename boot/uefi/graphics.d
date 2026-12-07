@@ -4,6 +4,7 @@ import abi.bootinfo;
 import abi.native;
 import boot.uefi.protocol;
 import drivers.video.framebuffer;
+import arch.uefi_video : findFirmwareVideo;
 
 /** GOP is owned by firmware only until ExitBootServices. No GOP pointer is
  * placed in BootInfo: the handoff contains just the physical pixel buffer and
@@ -19,11 +20,11 @@ struct GopMenu
     Result initialize(SystemTable* system) @nogc nothrow
     {
         this = GopMenu.init;
-        auto guid = gopGuid;
-        auto status = call(system.boot.f[BootService.locateProtocol], cast(ulong)&guid, 0, cast(ulong)&protocol);
-        if (status != success || protocol is null || protocol.mode is null)
+        protocol = findFirmwareVideo(system);
+        if (protocol is null || protocol.mode is null)
             return Result.notFound;
 
+        Status status;
         uint selected = uint.max;
         // QueryMode returns a caller-owned allocation. Free each result immediately;
         // do not retain its pointer across SetMode or the final memory map.

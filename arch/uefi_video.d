@@ -1,21 +1,21 @@
 module arch.uefi_video;
 
-import abi.native;
 import boot.uefi.protocol;
 
 /// Keep firmware-specific display workarounds out of the portable menu.
-Result prepareFirmwareVideo(SystemTable* system) @nogc nothrow
+Graphics* findFirmwareVideo(SystemTable* system) @nogc nothrow
 {
+    Graphics* existing;
+    auto guid = gopGuid;
+    if (call(system.boot.f[BootService.locateProtocol], cast(ulong)&guid, 0, cast(ulong)&existing) == success
+            && existing !is null)
+        return existing;
     version (AArch64)
     {
-        import arch.aarch64.uefi_video : installVgaGop;
+        import arch.aarch64.uefi_video : createVgaGop;
 
-        Graphics* existing;
-        auto guid = gopGuid;
-        if (call(system.boot.f[BootService.locateProtocol], cast(ulong)&guid, 0, cast(ulong)&existing) == success)
-            return Result.ok;
-        return installVgaGop(system);
+        return createVgaGop(system);
     }
     else
-        return Result.ok;
+        return null;
 }

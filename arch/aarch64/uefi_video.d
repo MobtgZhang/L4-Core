@@ -15,13 +15,12 @@ private __gshared VgaDisplay video;
 private __gshared Graphics protocol;
 private __gshared GraphicsMode mode;
 private __gshared GraphicsInfo information;
-private __gshared void* handle;
 
-Result installVgaGop(SystemTable* system) @nogc nothrow
+Graphics* createVgaGop(SystemTable* system) @nogc nothrow
 {
     auto result = video.initialize();
     if (result != Result.ok)
-        return result;
+        return null;
     firmware = system;
     information.width = 1024;
     information.height = 768;
@@ -34,10 +33,7 @@ Result installVgaGop(SystemTable* system) @nogc nothrow
     mode.framebufferSize = 1024 * 768 * 4;
     protocol = Graphics(cast(void*)&queryMode, cast(void*)&setMode,
             cast(void*)&blt, &mode);
-    auto guid = gopGuid;
-    auto status = call(system.boot.f[BootService.installProtocolInterface], cast(ulong)&handle,
-            cast(ulong)&guid, 0, cast(ulong)&protocol);
-    return status == success ? Result.ok : Result.io;
+    return &protocol;
 }
 
 private extern (C) Status queryMode(Graphics* self, uint number,

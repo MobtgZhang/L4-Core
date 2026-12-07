@@ -22,7 +22,6 @@ enum BootService : size_t
     waitForEvent = 9,
     closeEvent = 11,
     checkEvent = 12,
-    installProtocolInterface = 13,
     handleProtocol = 16,
     exitBootServices = 26,
     stall = 28,
