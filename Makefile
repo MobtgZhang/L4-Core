@@ -5,9 +5,9 @@ PYTHON ?= python3
 ARCH ?= x86_64
 CPUS ?= 2
 QEMU_DISPLAY ?= gtk
-QEMU_TMPDIR ?= $(CURDIR)/build/tmp
+QEMU_TMPDIR ?= /tmp
 
-.PHONY: build build-all run test test-fs check help
+.PHONY: build build-all run test test-fs test-repro check help
 
 build:
 	$(PYTHON) tools/build.py "$(ARCH)"
@@ -27,6 +27,9 @@ test:
 test-fs:
 	$(PYTHON) tools/test_filesystems.py
 
+test-repro:
+	$(PYTHON) tools/test_reproducible_images.py "$(ARCH)"
+
 check: build
 	@mkdir -p "$(QEMU_TMPDIR)"
 	TMPDIR="$(QEMU_TMPDIR)" $(PYTHON) tools/qemu.py "$(ARCH)" --screenshots --exercise-menu --cpus "$(CPUS)"
@@ -39,6 +42,7 @@ help:
 	@echo 'make build-all             Build all four architectures'
 	@echo 'make test                  Run host contract tests'
 	@echo 'make test-fs               Test all six disk filesystem formats'
+	@echo 'make test-repro [ARCH=all] Compare hashes of two clean image builds'
 	@echo 'make check [ARCH=all]       Build and verify UEFI, kernel and screenshots'
 	@echo 'Variables: PYTHON=python3 ARCH=x86_64 CPUS=2 QEMU_DISPLAY=gtk'
-	@echo 'QEMU_TMPDIR defaults to build/tmp for GUI and QMP temporary files'
+	@echo 'QEMU_TMPDIR defaults to /tmp for GUI and QMP temporary files'

@@ -14,8 +14,9 @@ from font_bitmap import FONT_ATLAS
 
 class DisplayProbe:
     def __init__(self, address, process):
+        self.capture_path = Path(address).with_name('capture.ppm')
         self.connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.connection.settimeout(5)
+        self.connection.settimeout(15)
         deadline = time.monotonic() + 5
         while True:
             try:
@@ -39,7 +40,10 @@ class DisplayProbe:
             request["arguments"] = arguments
         self.stream.write(json.dumps(request).encode() + b"\n")
         while True:
-            line = self.stream.readline()
+            try:
+                line = self.stream.readline()
+            except TimeoutError as error:
+                raise RuntimeError(f"QMP {command} timed out") from error
             if not line:
                 raise RuntimeError("QEMU disconnected during " + command)
             response = json.loads(line)
@@ -61,9 +65,8 @@ class DisplayProbe:
             if running:
                 self.execute("stop")
             try:
-                ppm = Path(output).with_suffix(".ppm")
-                self.execute("screendump", {"filename": str(ppm)})
-                width, height, pixels = read_ppm(ppm)
+                self.execute("screendump", {"filename": str(self.capture_path)})
+                width, height, pixels = read_ppm(self.capture_path)
                 verify_pixels(width, height, pixels, stage, uname_machine)
                 write_png(output, width, height, pixels)
                 return
