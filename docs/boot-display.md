@@ -22,6 +22,8 @@ ExitBootServices 后，只允许重新 GetMemoryMap 和 ExitBootServices。地�
 `drivers/video/vga.d` 独立接管显示。驱动查找 PCI `1234:1111`，通过 BAR0 获得
 显存，通过 BAR2 的 Bochs DISPI MMIO 窗口关闭、配置并重新启用 1024×768×32 模式，
 随后读取寄存器和显存验证结果。驱动自身不导入 UEFI 模块，也不调用 GOP。
+无法接管 Standard VGA 时，内核尝试使用 BootInfo 中的线性 framebuffer。
+若显存格式或映射无效，则使用串口输出。
 
 Standard VGA 的 BAR2 还映射 VGA 属性控制器。初始化需要重置其索引/数据翻转位，
 并设置 Palette Address Source 位以启用显示输出。只设置 DISPI 分辨率时，在没有
@@ -37,7 +39,7 @@ Standard VGA 的 BAR2 还映射 VGA 属性控制器。初始化需要重置其�
 - `arch/efi.d`：x86 UEFI Microsoft x64 调用桥和其他架构的 C ABI 调用。
 - `arch/<target>/boot.S`：固件入口、内核跳转、启动失败本地停机。
 - `arch/aarch64/uefi_video.d`：AAVMF 缺少 Standard VGA GOP 驱动时，在退出固件前
-  安装一个仅支持当前 VGA 模式的 GOP 实现；已有 GOP 时保留固件实现。
+  使用加载器私有的单模式 GOP，避免返回固件时留下指向 EFI 应用内存的回调。
 - `arch/targets.json`：QEMU 机器、固件与输入设备配置；LoongArch64 菜单自动化使用
   xHCI USB 键盘经固件输入协议传递按键。
 - `drivers/video/`：设备协议、显存绘图及字体，不包含 CPU 条件分支。
@@ -52,6 +54,9 @@ Standard VGA 的 BAR2 还映射 VGA 属性控制器。初始化需要重置其�
 python3 tools/test.py
 python3 tools/build.py all
 python3 tools/qemu.py all --screenshots --exercise-menu
+python3 tools/qemu.py all --screenshots --return-to-firmware
+python3 tools/qemu.py all --no-video --cpus 1
+python3 tools/qemu.py aarch64 --firmware-framebuffer --screenshots --cpus 4
 ```
 
 主机及内核契约测试覆盖 RGB/BGR 编码、越界裁剪、行尾 padding、映射长度、地址溢出、
@@ -59,9 +64,12 @@ python3 tools/qemu.py all --screenshots --exercise-menu
 `tools/qmp.py` 使用 QMP 暂停来宾并获取显示截图，验证背景、横条、标题字形和菜单选择
 区域，保存 PNG；与来宾自行报告的成功标志独立。`--exercise-menu` 发送按键进入
 内存映射页、返回菜单并选择诊断启动，同时验证内存映射截图和内核收到的诊断标志。
+`--return-to-firmware` 选择菜单第 4 项，验证加载器返回后固件启动管理器恢复执行，
+并检查内核未进入。结果记录于 `build/<arch>/qemu-firmware-return.json`。
 菜单内存映射使用加载器静态区中的有界 128 KiB 缓冲，避免大型固件映射超过旧的
 256 描述符容量，也避免占用固件应用栈。RISC-V 测试关机时使用 `-no-shutdown`
 保留最终画面，截图后由测试进程结束 QEMU。
+`--firmware-framebuffer` 在 AArch64 参考机型上用 ramfb 验证 GOP 线性显存交接与内核输出。
 
 2026-11-19 四架构、512 MiB 内存、2 CPU 配置均已通过上述测试。完整测试同时检查物理
 内存、SMP、VirtIO 块设备、默认 EXT4 根目录、系统字体读取、用户态特权隔离、IPC
@@ -70,10 +78,9 @@ python3 tools/qemu.py all --screenshots --exercise-menu
 ## 当前限制
 
 原生显示驱动面向 QEMU Standard VGA，不覆盖真实 GPU、VirtIO GPU、显示热插拔或多屏。
-PCI 枚举目前只扫描根总线。显示操作发生在启动阶段、沿用固件映射期间；进入每任务页表
-后尚未建立长期显示 MMIO 映射或用户态显示服务，因此后续终端日志仍使用串口。
+VGA 查找目前扫描根总线，VirtIO 块设备查找支持已配置的下游 PCIe 桥。
+内核在每个任务页表中保留特权帧缓冲映射，并将串口控制台内容镜像到屏幕。
 GOP 的 AArch64 补充实现只支持该 QEMU 设备和单一模式，不是通用固件显示驱动。
-当前图形自动化覆盖默认启动、内存映射页及诊断启动；返回固件分支尚未自动化。
 未在真机或其他固件/设备组合上验证，不据此宣称普遍硬件支持。
 
 这次显示接管实现不代表设计文档中 M0–M11 和完整 L4Re 兼容目标已全部完成。

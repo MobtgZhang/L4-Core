@@ -6,8 +6,8 @@
 `EFI/BOOT/*.EFI`、`kernel.elf` 和 `initrd.tar`。UEFI 加载器通过固件文件协议
 读取这些文件，显示 GOP 菜单，然后调用 `ExitBootServices()` 进入内核。
 
-第二块是默认 EXT4 根盘。内核通过原生 VirtIO 块驱动读取它，再调用
-`Vfs.mountRoot()` 将 `/` 切换到已校验的干净 EXT2/3/4 卷；参考镜像使用 EXT4。
+第二块是 GPT 磁盘。内核通过原生 VirtIO 块驱动读取主备 GPT，从 Linux 文件系统
+分区挂载已校验的干净 EXT4 卷作为 `/`，再加载该卷上的静态 D 引导程序。
 切换成功后释放原有 initrd VFS 节点的逻辑内容，文件按请求直接从磁盘读取；每个文件
 不再受内存 VFS 的 2048 字节容量限制。挂载失败保留前一个根目录。当前挂载验证超级块、
 格式特性和几何范围；文件与目录元数据在访问时进一步检查。没有实现固件直接从 EXT
@@ -18,13 +18,14 @@
 目录树位于 `build/<arch>/root/`，根盘位于 `build/<arch>/rootfs.ext4`，包含：
 
 - `/etc/motd`：用于确认实际访问 EXT4 根目录的启动信息。
-- `/etc/fstab`：声明参考平台第二块 VirtIO 盘为只读 EXT4 根目录。
+- `/boot/init.elf`：架构对应的静态 D 引导程序。
+- `/etc/fstab`：声明参考平台第二块 VirtIO 盘的第一分区为只读 EXT4 根目录。
 - `/etc/console.conf`：记录 Sarasa Mono SC 和保留大小写的设置。
 - `/usr/share/fonts/`：四套字体、许可证和 SHA-256 清单。
 
 这些配置文件目前记录镜像约定，尚无通用 fstab 或控制台配置加载服务。
-QEMU 工具将根盘复制为 `data.img`，并在文件系统末尾另加 1 MiB 测试空间；
-块设备写入测试只使用此区域，完成后恢复原数据。默认根文件系统以只读方式使用。
+QEMU 工具生成 `data.img`，包含根分区、独立的 1 MiB 测试分区和备份 GPT；块设备
+写入测试只访问带测试类型与签名的分区，完成后恢复原数据。根文件系统以只读方式使用。
 
 ## 格式支持范围
 
@@ -60,16 +61,21 @@ EXT 符号链接尚不跟随，目录查找为线性扫描，单目录最多遍�
 `servers/vfs/volume.d` 提供有界的分区字节视图和显式小端解码，文件系统解析不依赖
 主机结构体对齐。`disk.d` 探测格式并派发至 `fat16.d`、`fat32.d`、`ntfs.d` 和 `ext.d`。
 
-`servers/storage/partition.d` 提供有界 MBR/GPT 分区发现：校验扇区范围、重叠和
-表几何，但不验证 GPT 条目 CRC、备份表或保护性 MBR。发现与格式探测分离，
+`servers/storage/partition.d` 提供有界 MBR/GPT 分区发现，校验扇区范围、重叠和
+表几何。GPT 路径同时校验保护性 MBR、主备头和分区表各自的 CRC，以及主备表一致性。
+发现与格式探测分离，
 `DiskFilesystem.mount(device, firstSector, sectorCount)` 读取显式选择的分区；
 `Vfs.mountPartition(path, device, partition)` 将发现结果交给同一挂载路径。
-`Vfs.mountRoot(device)` 接受整盘 EXT2/3/4 作为根盘，参考镜像使用 EXT4；
+`Vfs.mountRoot(device)` 接受整盘 EXT2/3/4 作为根盘。
 `Vfs.mountRootPartition(device, partition)` 接受显式选择的 EXT2/3/4 分区。
 `Vfs.mountPartition(path, device, partition)` 可把 FAT16/FAT32/NTFS/EXT2/3/4
-分区挂载到目录，尚不自动扫描根盘分区或按格式选择分区。
-服务逻辑放在 `servers/`，但目前在内核启动阶段执行，尚未迁移至独立用户态进程。
-进入任务页表后，长期驱动 MMIO/DMA 映射和用户态存储服务仍待实现。
+分区挂载到目录。存储服务按 PCI 枚举顺序探测最多 16 个 VirtIO 块设备，在每个磁盘上
+验证分区表、EXT 卷以及目标架构的 `/boot/init.elf`，并选择首个通过验证的设备。
+有分区表的候选磁盘须具有唯一的 Linux 文件系统分区。探测失败的设备在确认重置后
+释放 DMA 页。
+参考镜像使用 EXT4，包含架构对应的 `/boot/init.elf` 和独立的 `/boot/child.elf`。
+驱动 MMIO 和 DMA 缓冲在切换任务页表后仍可供内核使用。存储服务在内核内运行，
+独立用户态存储服务与 IOMMU 隔离仍待实现。
 
 ## 验证与结果
 
@@ -78,6 +84,7 @@ python3 tools/test.py
 python3 tools/test_filesystems.py
 python3 tools/build.py all
 python3 tools/qemu.py all --screenshots --exercise-menu
+python3 tools/qemu.py all --no-video --cpus 1 --extra-block-device
 ```
 
 主机测试使用真实 mkfs 工具生成六种镜像，通过 D 读取器验证小文件、空文件、
@@ -93,9 +100,14 @@ QEMU 回归在四架构上验证实际 VirtIO 根盘挂载、`/etc/motd` 和四�
 
 ```text
 PASS default EXT4 root mounted from hardware block device
+PASS EXT4 root selected from validated primary and backup GPT
+PASS bootstrap user ELF validated and loaded from EXT4
 PASS four system font families streamed from EXT4 root
+PASS managed VirtIO block flush
 BOOT TEST PASS
 ```
+
+块设备写入和刷新测试只使用带专用标记的 GPT 测试分区，校验写入内容并恢复原扇区。
 
 结果、完整命令与日志路径记录在 `build/<arch>/qemu-result.json`。
 NTFS 嵌套目录、EXT 三级间接和外部 extent 树虽有读取实现，目前测试镜像尚未覆盖

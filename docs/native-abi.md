@@ -51,6 +51,37 @@ nonzero reserved argument, and validates the entire destination before copying.
 The machine name is selected in `arch/target.d`; other fields are common kernel
 identity. This is a native interface, not the Linux syscall ABI.
 
+Operations 23–26 manage children and delegated anonymous faults:
+
+- `processSpawn(factory, pathPointer, pathBytes)` returns zero and puts a child
+  handle in the received-word register. The initial task's factory selector is
+  `0x1_0000_0003`. The path resolves against the read-only disk root and must name
+  a static ELF that fits the target's bootstrap mapping window.
+- `processWait(child, 0, 0)` returns `-Result.wouldBlock` until the child's
+  context has been reclaimed. Success puts the sign-extended exit code in the
+  received-word register and consumes the handle.
+- `pagerPoll(child, 0, 0)` returns `-Result.wouldBlock` if there is no pending
+  fault. Success puts the aligned fault address in the received-word register
+  and `MemoryAccess` in the reply-token register. Polling leaves the fault pending.
+- `pagerResolve(child, pageAddress, access)` accepts a matching pending fault from
+  the parent. On success the kernel maps a zeroed frame and the child can retry
+  the original instruction.
+
+Operations 27–28 delegate a capability to a live child:
+
+- `capOffer(child, selector, rights)` requires `Rights.grant` and a nonempty
+  subset of the source rights. One offer may be pending per child.
+- `capTake(0, 0, 0)` installs the offered capability and returns its child-local
+  selector in the received-word register. An empty inbox returns `-Result.wouldBlock`.
+  Revoking the source before acceptance makes the offer stale. A full recipient
+  space returns `-Result.exhausted` and retains the offer for retry.
+
+After acceptance the source and recipient slots share a derivation tree. Revoking
+the source, or reclaiming the sender's space on exit, invalidates descendants in
+both spaces. Reclaiming the recipient unlinks its capabilities and preserves slot
+generations for later children. Delegation is limited to direct parent-to-child
+relationships and uses separate calls from IPC.
+
 Console `write(pointer, bytes, 0)` uses the initial console capability and the
 same checked IO path. Device offsets are currently zero; seekable byte offsets
 belong to file descriptions. Every transfer is limited to 512 bytes. Paths are

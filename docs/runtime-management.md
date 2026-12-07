@@ -9,18 +9,20 @@ and synchronizes the local TLB. Common modules never encode CPU registers or PTE
 
 `kernel/memory/physical.d` tracks UEFI conventional RAM and exact allocation
 ownership. Boot allocations remain reserved. `kernel/memory/space.d` owns each
-initial process's anonymous regions and committed frames. Reservations are lazy:
-a permitted translation fault allocates a frame, zeros it, updates the software
-ownership map and installs the hardware mapping. Invalid addresses and permission
-faults terminate only the faulting user task. Anonymous memory cannot be executable.
+process's anonymous regions and committed frames. A permitted translation fault
+allocates and maps a zeroed frame immediately for an initial task, or suspends a
+spawned child while its parent handles the fault. Invalid addresses and permission
+faults terminate the faulting user task. Anonymous memory cannot be executable.
 
-Each initial process has four RX image pages, a separate RW/NX stack page, guards
-and a bounded anonymous aperture in the same leaf table. Limits are 16 regions
-and 64 anonymous pages per process. Permission changes apply to a complete region;
-release takes its exact base address. Unmapping and TLB invalidation precede frame
-reuse. Exit and fatal user exceptions release anonymous frames and file handles.
-Initial image, page-table and kernel-stack allocations are pinned for this boot;
-there is no general process factory or static-address-space destructor yet.
+Each user process maps static ELF segments within seven pages at the bootstrap
+address, with a separate RW/NX stack page, guard pages and a bounded anonymous
+aperture in the same leaf table. The loader reads a static ELF of at most 64 KiB
+from EXT4, checks the target architecture, denies writable-executable segments,
+and zeroes BSS. Limits are 16 regions and 64 anonymous pages per process. A
+protection change covers a complete region and release takes its exact base.
+Unmapping and TLB invalidation precede frame reuse. Exit and fatal user exceptions
+release image, user-stack and anonymous frames along with file handles. Page tables
+and kernel stacks are also released once execution has switched away from them.
 
 Checked IO validates the entire range, resolves lazy pages, and copies through
 owned physical mappings. It never dereferences arbitrary user virtual pointers
@@ -64,33 +66,49 @@ consume `kernel/smp/work.d` mailboxes, rather than parking permanently. The pool
 supports at most 64 CPUs, one outstanding job per auxiliary CPU, generation-tagged
 tickets, completion results and acknowledged idle-worker shutdown.
 
-One serialized producer submits and collects work; each AP is its mailbox's sole
-consumer. Release/acquire operations publish job arguments, completion values and
-writes performed by a job. A busy job cannot be stopped or cancelled; its argument
-must remain valid until collected. The caller supplies independent work and must
+Coordinators can submit, cancel and collect work through a per-mailbox lock. Each AP
+is its mailbox's sole consumer. Release/acquire operations publish job arguments,
+completion values and writes performed by a job. Cancellation succeeds only before
+the worker starts the job. The argument must remain valid until cancellation or
+collection succeeds. The caller supplies independent work and must
 serialize access to shared state. User processes still execute on the boot CPU;
 there is no process migration, cross-core user scheduling, TLB shootdown or CPU
 hotplug. Worker jobs must not enter the boot CPU's scheduler, allocator or services.
 
 ## Process and job lifecycle
 
-`kernel/task/process.d` is a bounded lifecycle model: one address space belongs to
-one process, parent references are validated, a process owns at most one scheduler
-thread, and stop records an exit code that `wait` exposes without reaping the slot.
+`kernel/task/execution.d` starts two initial tasks from `/boot/init.elf`. A task
+with the bootstrap factory capability can spawn an independent static ELF by path
+from the disk root. Two slots are shared by spawned children. Parent-bound,
+generation-tagged handles support polling for exit and reaping the slot. A child
+initially receives only the console capability. Parent exit also stops its children.
+
+When a child faults in an anonymous reservation, it blocks with a pending address
+and access pair. The parent polls and resolves the specific fault. The kernel still
+allocates and zeroes the frame and checks its mapping permissions. User-copy IO can
+commit valid backing pages synchronously. General user-owned frame mapping and
+asynchronous fault notification remain open work.
+
+`kernel/task/process.d` and `kernel/job/manager.d` provide separate bounded models
+for hosted contracts. Each modeled process owns at most one scheduler thread.
 `kernel/job/manager.d` models queued/assigned/running/completed/failed/cancelled
 jobs. Owner-scoped assignment, completion, cancellation and reaping prevent one
 submitter from mutating another owner's job; `reapOwner` cancels queued or assigned
-jobs and reclaims terminal records, but refuses to reclaim a running job. These
-modules are not yet wired to a dynamic ELF process factory or a user-space root
-server; the two bootstrap tasks still use `kernel/task/execution.d`.
+jobs and reclaims terminal records, but refuses to reclaim a running job.
 
 ## Files, devices and IO
 
 `servers/storage/service.d` owns the persistent VirtIO block transport and DMA
-pages. MMIO and DMA resource claims are registered with the device manager. VFS
+pages. PCI discovery follows bridges configured by firmware and discovers the
+VirtIO transport on downstream buses. The boot probe validates the EXT volume
+and bootstrap ELF before selecting a disk. Skipped disks must acknowledge reset
+before their DMA pages are released. MMIO and DMA resource claims for the selected
+disk are registered with the device manager. VFS
 sector requests pass through managed owner checks. Driver MMIO windows are retained
 as supervisor mappings when firmware page tables are replaced. The transport uses
 one synchronous, polled request at a time and keeps DMA buffers pinned on failure.
+Flush uses the same device-owner checks and requires the host to advertise the
+VirtIO flush feature.
 
 VFS supports longest component-prefix mount routing, bounded RAM and disk mounts,
 unmount checks, and a default EXT4 disk root. `/tmp` is a writable RAM mount.
@@ -113,11 +131,10 @@ manager checks IO ownership, method availability and completion lengths. An
 impossible completion length marks the driver failed. Initial user tasks receive
 only a write capability for the system console; no raw-disk capability is granted.
 
-`kernel/task/services.d` currently dispatches these services inside the kernel.
-Service modules and sector/IO contracts are separated so an IPC transport can be
-added, but they are **not independent user processes yet**. A user-space pager,
-root server, dynamic ELF process creation and L4Re compatibility remain future
-work; the project does not claim a complete L4Re implementation.
+`kernel/task/services.d` dispatches VFS and device operations inside the kernel.
+Independent user processes for these services, IRQ- and IOMMU-backed driver
+isolation, and an L4Re Runtime remain open work. The single-word C IPC interface
+is documented in [l4sys.md](l4sys.md).
 
 ## Verification
 
@@ -131,10 +148,11 @@ completions. Filesystem tests use actual mkfs fixtures and malformed
 metadata for all six supported disk formats.
 
 Each architecture's QEMU test boots real UEFI and executes isolated D user code.
-It requires actual demand faults, private heap contents across context switches,
+It requires actual demand faults, private ELF data, zero-filled BSS and private heap contents across context switches,
 stack/heap IO, EXT4 reads after MMU replacement, writable RAM file operations,
 permission errors without offset consumption, timeout progress with no runnable
 peer, privilege-fault containment and illegal-instruction containment. Final
-accounting checks that anonymous-page availability returns to its baseline and
-all file descriptions close, including resources deliberately left open by tasks.
-AP tests dispatch jobs concurrently to every auxiliary CPU and validate results.
+accounting covers user images, stacks, anonymous frames, page tables, kernel
+stacks, and file descriptions. A separate child ELF exercises factory permissions,
+slot reuse, parent-mediated faults and cleanup after the parent exits. AP tests
+dispatch jobs concurrently to every auxiliary CPU and validate results.
