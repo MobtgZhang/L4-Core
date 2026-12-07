@@ -8,6 +8,8 @@ import kernel.memory.virtual_;
 /// A zero physical address removes the entry. The caller validates all arguments.
 alias UpdatePage = void function(ulong root, ulong leaf, ulong index,
         ulong physical, uint flags) @nogc nothrow;
+alias EncodeUserPage = ulong function(ulong physical, uint flags) @nogc nothrow;
+enum initialMappingLimit = 9;
 
 /** Per-process ownership and demand paging, independent of CPU page formats.
  *
@@ -31,11 +33,14 @@ struct UserMemory
 
     private PhysicalAllocator* allocator;
     private UpdatePage update;
+    private EncodeUserPage encode;
     private ulong root, leaf, heap, ceiling;
     private Region[16] regions;
     private OwnedPage[64] owned;
+    private Mapping[initialMappingLimit] initial;
     private AddressSpace mappings;
     uint faults;
+    bool delegated;
 
     void initialize(PhysicalAllocator* allocator, UpdatePage update, ulong root,
             ulong leaf, ulong heap, ulong ceiling) @nogc nothrow
@@ -51,7 +56,52 @@ struct UserMemory
 
     Result track(ulong address, ulong physical, ulong pages, uint flags) @nogc nothrow
     {
-        return mappings.map(address, physical, pages, flags | MapFlags.user);
+        if (allocator is null || update is null || !allocator.owns(physical, pages)
+                || address >= heap || pages > (heap - address) / 4096
+                || (address & ~0x1fffffUL) != (heap & ~0x1fffffUL))
+            return Result.invalid;
+        foreach (ref mapping; initial)
+            if (mapping.pages && mapping.pa == physical)
+                return Result.busy;
+        foreach (ref mapping; initial)
+            if (!mapping.pages)
+            {
+                auto result = mappings.map(address, physical, pages, flags | MapFlags.user);
+                if (result == Result.ok)
+                    mapping = Mapping(address, physical, pages, flags);
+                return result;
+            }
+        return Result.exhausted;
+    }
+
+    Result installInitial(const(Mapping)[] entries, EncodeUserPage encode) @nogc nothrow
+    {
+        if (encode is null || leaf == 0 || mappings.count || entries.length > initial.length)
+            return Result.invalid;
+        foreach (size_t index, ref entry; entries)
+        {
+            auto result = track(entry.va, entry.pa, entry.pages, entry.flags);
+            if (result != Result.ok)
+            {
+                foreach (ref installed; initial[0 .. index])
+                {
+                    mappings.unmap(installed.va);
+                    installed = Mapping.init;
+                }
+                return result;
+            }
+        }
+        foreach (ref entry; entries)
+            foreach (page; 0 .. entry.pages)
+                (cast(ulong*) leaf)[((entry.va >> 12) + page) & 511] =
+                    encode(entry.pa + page * 4096, entry.flags);
+        this.encode = encode;
+        return Result.ok;
+    }
+
+    Result allocateFrameRange(ulong pages, out ulong physical) @nogc nothrow
+    {
+        return allocator.allocate(pages, physical, 4096, ceiling);
     }
 
     static bool validFlags(uint flags) @nogc nothrow
@@ -99,8 +149,42 @@ struct UserMemory
         return Result.exhausted;
     }
 
+    private const(Region)* regionAt(ulong address) const @nogc nothrow
+    {
+        foreach (ref region; regions)
+            if (region.pages && address >= region.address && address - region.address < region.pages * 4096)
+                return &region;
+        return null;
+    }
+
+    bool shouldDelegate(ulong address, uint access) const @nogc nothrow
+    {
+        if (!delegated)
+            return false;
+        auto region = regionAt(address);
+        ulong physical;
+        return region !is null && access && (region.flags & access) == access
+            && mappings.translate(address, access | MapFlags.user, physical) == Result.notFound;
+    }
+
+    private void setPage(ulong address, ulong physical, uint flags, bool active) @nogc nothrow
+    {
+        ulong index = (address >> 12) & 511;
+        if (active)
+            update(root, leaf, index, physical, flags);
+        else
+            (cast(ulong*) leaf)[index] = physical ? encode(physical, flags) : 0;
+    }
+
     /// Resolve only authorized translation faults. Permission faults stay faults.
     Result fault(ulong address, uint access) @nogc nothrow
+    {
+        if (shouldDelegate(address, access))
+            return Result.wouldBlock;
+        return commit(address, access, true);
+    }
+
+    Result commit(ulong address, uint access, bool active) @nogc nothrow
     {
         if (!access || (access & ~7U))
             return Result.invalid;
@@ -108,10 +192,9 @@ struct UserMemory
         auto known = mappings.translate(address, access | MapFlags.user, physical);
         if (known != Result.notFound)
             return known;
-        foreach (region; regions)
+        auto region = regionAt(address);
+        if (region !is null)
         {
-            if (!region.pages || address < region.address || address - region.address >= region.pages * 4096)
-                continue;
             if ((region.flags & access) != access)
                 return Result.denied;
             foreach (ref page; owned)
@@ -128,7 +211,7 @@ struct UserMemory
                         allocator.release(physical, 1);
                         return result;
                     }
-                    update(root, leaf, (aligned >> 12) & 511, physical, region.flags);
+                    setPage(aligned, physical, region.flags, active);
                     page = OwnedPage(aligned, physical);
                     ++faults;
                     return Result.ok;
@@ -221,7 +304,7 @@ struct UserMemory
         return Result.notFound;
     }
 
-    Result release(ulong address) @nogc nothrow
+    Result release(ulong address, bool active = true) @nogc nothrow
     {
         foreach (ref region; regions)
             if (region.pages && region.address == address)
@@ -231,7 +314,7 @@ struct UserMemory
                     {
                         // Remove access and invalidate TLBs before returning a
                         // frame to the allocator for use by another process.
-                        update(root, leaf, (page.address >> 12) & 511, 0, 0);
+                        setPage(page.address, 0, 0, active);
                         mappings.unmap(page.address);
                         if (allocator.release(page.physical, 1) != Result.ok)
                             return Result.io;
@@ -243,10 +326,26 @@ struct UserMemory
         return Result.notFound;
     }
 
-    void clear() @nogc nothrow
+    Result clear(bool active = true) @nogc nothrow
     {
         foreach (region; regions)
             if (region.pages)
-                release(region.address);
+            {
+                auto result = release(region.address, active);
+                if (result != Result.ok)
+                    return result;
+            }
+        foreach (ref mapping; initial)
+            if (mapping.pages)
+            {
+                foreach (page; 0 .. mapping.pages)
+                    setPage(mapping.va + page * 4096, 0, 0, active);
+                auto result = allocator.release(mapping.pa, mapping.pages);
+                if (result != Result.ok)
+                    return result;
+                mappings.unmap(mapping.va);
+                mapping = Mapping.init;
+            }
+        return Result.ok;
     }
 }

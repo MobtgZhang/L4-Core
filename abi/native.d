@@ -63,7 +63,13 @@ enum Syscall : ulong
     fileRemove,
     deviceRead,
     deviceWrite,
-    uname
+    uname,
+    processSpawn,
+    processWait,
+    pagerPoll,
+    pagerResolve,
+    capOffer,
+    capTake
 }
 
 /// Fixed native wire layout. Every field is an ASCII, NUL-terminated string.
@@ -78,6 +84,7 @@ static assert(UtsName.sizeof == 325);
 /// Drivers are owned by the system service, independently of client lifetimes.
 enum ulong systemDeviceOwner = ulong.max;
 enum ulong consoleCapability = 0x1_0000_0002UL;
+enum ulong bootstrapFactoryCapability = 0x1_0000_0003UL;
 
 /// Anonymous memory is readable, optionally writable, and never executable.
 enum MemoryAccess : uint { read = 1, write = 2, execute = 4 }

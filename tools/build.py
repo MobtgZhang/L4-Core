@@ -42,24 +42,38 @@ def build(arch):
     assembler = prefix+'-linux-gnu-as'
     linker = prefix+'-linux-gnu-ld'
     asflags = target['assembler_flags']
-    # Build the isolated test process as D code at its user virtual address.
-    # The kernel embeds the resulting read-only pages, not architecture test code.
     user_base = int(target['user_base'], 0)
-    compile_d(arch, ['abi/native.d', 'runtime/memory.d', 'runtime/native/syscall.d',
-                     'tests/userspace/main.d'], out/'user.o')
     run([assembler, *asflags, ROOT/'arch'/arch/'user.S', '-o', out/'user-entry.o'])
-    user_script = out/'user.ld'
-    user_script.write_text(f'''ENTRY(_user_start)
+    user_cc = prefix+'-linux-gnu-gcc'
+    run([user_cc, *target['user_c_flags'], '-pipe', '-std=c11', '-Os', '-ffreestanding', '-fno-pie',
+         '-fno-stack-protector', '-Wall', '-Wextra', '-Werror', '-Iruntime/l4sys/include',
+         '-c', 'tests/userspace/l4sys.c', '-o', out/'l4sys-probe.o'])
+    for name, source, image_base in (('user', 'main', user_base),
+                                     ('child', 'child', user_base + 0x2000)):
+        user_sources = ['abi/native.d', 'runtime/memory.d', 'runtime/native/syscall.d',
+                        f'tests/userspace/{source}.d']
+        user_objects = [out/'user-entry.o', out/f'{name}.o']
+        if name == 'user':
+            user_sources.append('runtime/l4sys/ipc.d')
+            user_objects.append(out/'l4sys-probe.o')
+        compile_d(arch, user_sources, out/f'{name}.o')
+        user_script = out/f'{name}.ld'
+        user_script.write_text(f'''ENTRY(_user_start)
+PHDRS {{ text PT_LOAD FLAGS(5); rodata PT_LOAD FLAGS(4); data PT_LOAD FLAGS(6); }}
 SECTIONS {{
- . = {user_base:#x};
- .text : {{ *(.text*) *(.rodata*) *(.srodata*) *(.got*) }}
+ . = {image_base:#x};
+ .text : {{ *(.text*) }} :text
+ . = ALIGN(4096);
+ .rodata : {{ *(.rodata*) *(.srodata*) }} :rodata
+ . = ALIGN(4096);
+ .data : {{ *(.data*) *(.sdata*) *(.got*) }} :data
+ .bss : {{ *(.bss*) *(.sbss*) *(COMMON) }} :data
  /DISCARD/ : {{ *(.eh_frame*) *(.comment*) *(.note*) }}
- ASSERT(SIZEOF(.text) <= 16384, "Initial user image exceeds four RX pages")
+ ASSERT(. <= {user_base + 0x7000:#x}, "Initial user image overlaps stack guard page")
 }}
 ''')
-    run([linker, '--no-relax', '-T', user_script, out/'user-entry.o',
-         out/'user.o', '-o', out/'user.elf'])
-    run([prefix+'-linux-gnu-objcopy', '-O', 'binary', out/'user.elf', out/'user.bin'])
+        run([linker, '--no-relax', '-z', 'max-page-size=4096', '-T', user_script,
+             *user_objects, '-o', out/f'{name}.elf'])
     run([assembler, *asflags, ROOT/'arch'/arch/'boot.S', '-o',out/'boot.o'])
     loader_script = out/'loader.ld'
     loader_script.write_text('''ENTRY(_efi_entry)
@@ -81,7 +95,7 @@ SECTIONS {
 ''')
     run([linker,'-shared','--no-dynamic-linker','-Bsymbolic','--no-relax','-z','max-page-size=4096','-T',loader_script,out/'boot.o',out/'loader.o','-o',out/'loader.elf'])
     convert(out/'loader.elf',esp/'EFI'/'BOOT'/bootname)
-    kernel_sources = COMMON + ['tests/contracts.d', 'tests/management.d','tests/runtime.d','tests/ipc.d','tests/fat16.d', 'tests/video.d', 'tests/storage.d', 'tests/smp.d', 'arch/cpu.d', 'kernel/main.d', 'arch/platform.d', 'arch/io.d', 'arch/clock.d', 'arch/firmware/topology.d']
+    kernel_sources = COMMON + ['boot/common/elf.d', 'tests/contracts.d', 'tests/management.d','tests/runtime.d','tests/ipc.d','tests/fat16.d', 'tests/video.d', 'tests/storage.d', 'tests/smp.d', 'arch/cpu.d', 'kernel/main.d', 'arch/platform.d', 'arch/io.d', 'arch/clock.d', 'arch/firmware/topology.d']
     kernel_sources += ['arch/'+arch+'/machine.d', 'arch/'+arch+'/memory.d', 'arch/'+arch+'/smp.d']
     compile_d(arch, kernel_sources, out/'kernel.o')
     objects = [out/'kernel.o']
@@ -115,8 +129,18 @@ SECTIONS {{
                 info.type=tarfile.DIRTYPE; info.mode=0o755; archive.addfile(info)
             else:
                 info.size=len(content); info.mode=0o444; archive.addfile(info,io.BytesIO(content))
-    fonts = build_rootfs(out)
-    manifest = {'root_filesystem': 'ext4', 'root_image_sha256': hashlib.sha256((out/'rootfs.ext4').read_bytes()).hexdigest(), 'fonts': fonts, 'architecture':arch, 'ldc':subprocess.check_output([os.environ.get('LDC', 'ldc2'),'--version'],text=True).splitlines()[0], 'linker':subprocess.check_output([linker,'--version'],text=True).splitlines()[0], 'files':{str(p.relative_to(esp)):hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(esp.rglob('*')) if p.is_file()}}
+    fonts = build_rootfs(out, arch)
+    manifest = {
+        'architecture': arch,
+        'root_filesystem': 'ext4',
+        'root_image_sha256': hashlib.sha256((out/'rootfs.ext4').read_bytes()).hexdigest(),
+        'fonts': fonts,
+        'ldc': subprocess.check_output([os.environ.get('LDC', 'ldc2'), '--version'], text=True).splitlines()[0],
+        'user_cc': subprocess.check_output([user_cc, '--version'], text=True).splitlines()[0],
+        'linker': subprocess.check_output([linker, '--version'], text=True).splitlines()[0],
+        'files': {str(path.relative_to(esp)): hashlib.sha256(path.read_bytes()).hexdigest()
+                  for path in sorted(esp.rglob('*')) if path.is_file()},
+    }
     (out/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
     print(f'BUILD PASS {arch}: {esp}')
 

@@ -87,8 +87,15 @@ uint managementContracts(Report report) @nogc nothrow
     check(memory.reserve(1, 3, other) == Result.ok && other == address
             && memory.fault(other, 1) == Result.ok && frames[4090] == 0,
             "FAIL recycled frame zeroing");
-    memory.clear();
-    check(allocator.available == 6 && updates >= 7, "FAIL managed exit reclaim");
+    ulong image, stack;
+    check(allocator.allocate(2, image) == Result.ok && allocator.allocate(1, stack) == Result.ok
+            && memory.track(0x4000, image, 2, MapFlags.read | MapFlags.execute) == Result.ok
+            && memory.track(0x8000, stack, 1, MapFlags.read | MapFlags.write) == Result.ok,
+            "FAIL managed initial frame ownership");
+    check(memory.track(0x9000, stack, 1, MapFlags.read) == Result.busy
+            && memory.release(0x8000) == Result.notFound, "FAIL managed initial mapping protection");
+    check(memory.clear() == Result.ok && allocator.available == 6 && removals == 6
+            && memory.copyIn(0x4000, output[]) == Result.denied, "FAIL managed exit reclaim");
     report("PASS demand paging ownership protection and checked copy contracts");
 
     filesystem = Vfs.init;
@@ -155,6 +162,15 @@ uint managementContracts(Report report) @nogc nothrow
     check(pool.poll(1) && pool.collect(1, ticket, result, value) == Result.ok
             && result == Result.ok && value == 120, "FAIL worker completion ordering");
     check(pool.collect(1, ticket, result, value) == Result.stale, "FAIL worker stale ticket");
+    ulong cancelled, replacementJob;
+    check(pool.submit(1, &job, 8, cancelled) == Result.ok
+            && pool.cancel(1, ticket) == Result.stale && pool.cancel(1, cancelled) == Result.ok
+            && pool.collect(1, cancelled, result, value) == Result.stale,
+            "FAIL worker cancel queued ticket");
+    check(pool.submit(1, &job, 9, replacementJob) == Result.ok && pool.poll(1)
+            && pool.cancel(1, replacementJob) == Result.busy
+            && pool.collect(1, replacementJob, result, value) == Result.ok && value == 154,
+            "FAIL worker cancellation after completion");
     check(pool.requestStop(1) == Result.ok && !pool.poll(1) && pool.online() == 1,
             "FAIL worker stop acknowledgement");
     report("PASS SMP work submission completion and stop contracts");

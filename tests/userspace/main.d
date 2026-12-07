@@ -6,10 +6,13 @@ import core.volatile : volatileLoad, volatileStore;
 
 // Both initial tasks receive a capability for the same endpoint in slot 1.
 extern (C) void native_fault_probe() @nogc nothrow;
+extern (C) int l4sys_probe(ulong endpoint, ulong readOnly) @nogc nothrow;
 
 enum ulong endpoint = 0x1_0000_0001UL;
+private __gshared ulong imageData = 0x4c34454c46UL;
+private __gshared ulong imageBss;
 
-private void require(bool condition) @nogc nothrow
+pragma(inline, false) private void require(bool condition) @nogc nothrow
 {
     if (condition)
         return;
@@ -33,6 +36,12 @@ private void busy(uint iterations) @nogc nothrow
  */
 private void management(ulong taskId) @nogc nothrow
 {
+    require(volatileLoad(&imageData) == 0x4c34454c46UL && volatileLoad(&imageBss) == 0);
+    volatileStore(&imageData, taskId);
+    volatileStore(&imageBss, taskId + 1);
+    invoke(Syscall.yield_);
+    require(volatileLoad(&imageData) == taskId && volatileLoad(&imageBss) == taskId + 1);
+    write("PASS userspace ELF data and zero-filled BSS are isolated\n");
     require(invoke(cast(Syscall) ulong.max).result == -cast(long) Result.unsupported);
     require(reserve(65) == -cast(long) Result.invalid);
     require(reserve(1, 7) == -cast(long) Result.denied);
@@ -93,8 +102,8 @@ private void client() @nogc nothrow
     require(child.result > 0);
     require(invoke(Syscall.ipcSend, child.result, 0).result == -cast(long) Result.denied);
 
-    auto response = invoke(Syscall.ipcCall, endpoint, 0x1234);
-    require(response.result == 0 && response.word == 0x5678);
+    require(l4sys_probe(endpoint, child.result) == 0);
+    write("PASS L4Sys C one-word call reached a Native IPC server\n");
     require(invoke(Syscall.ipcSend, endpoint, 0xbeef).result == 0);
     // The server stays runnable but does not receive this message. Timer expiry
     // must remove the queued sender and return cancellation to this client.
@@ -118,6 +127,84 @@ private void server() @nogc nothrow
     // runnable task remains: timeout progress must survive the idle interval.
     require(invoke(Syscall.ipcReceive, endpoint, 0, 2).result == -cast(long) Result.cancelled);
     write("PASS userspace IPC timeout with no runnable peer\n");
+}
+
+private Reply waitForFault(ulong handle) @nogc nothrow
+{
+    foreach (attempt; 0 .. 64)
+    {
+        auto fault = invoke(Syscall.pagerPoll, handle);
+        if (fault.result == 0)
+            return fault;
+        require(fault.result == -cast(long) Result.wouldBlock);
+    }
+    require(false);
+    return Reply.init;
+}
+
+private ulong offerEndpoint(ulong handle) @nogc nothrow
+{
+    enum rights = Rights.read | Rights.grant;
+    auto source = invoke(Syscall.capDerive, endpoint, rights | Rights.control);
+    require(source.result > 0);
+    require(invoke(Syscall.capOffer, handle, source.result, 0).result == -cast(long) Result.invalid);
+    require(invoke(Syscall.capOffer, handle, source.result, Rights.write).result == -cast(long) Result.denied);
+    require(invoke(Syscall.capOffer, handle, source.result, rights).result == 0);
+    return source.result;
+}
+
+private void waitForChild(ulong handle, ulong source) @nogc nothrow
+{
+    auto fault = waitForFault(handle);
+    require(fault.word != 0 && !(fault.word & 4095) && fault.token == MemoryAccess.write);
+    require(invoke(Syscall.pagerResolve, handle, fault.word + 4096, fault.token).result == -cast(long) Result.invalid);
+    require(invoke(Syscall.pagerResolve, handle, fault.word, MemoryAccess.execute).result == -cast(long) Result.invalid);
+    require(invoke(Syscall.capRevoke, source).result == 0);
+    require(invoke(Syscall.pagerResolve, handle, fault.word, fault.token).result == 0);
+    foreach (attempt; 0 .. 64)
+    {
+        auto child = invoke(Syscall.processWait, handle);
+        if (child.result == 0)
+        {
+            require(child.word == 42);
+            require(invoke(Syscall.processWait, handle).result == -cast(long) Result.stale);
+            require(invoke(Syscall.pagerPoll, handle).result == -cast(long) Result.stale);
+            return;
+        }
+        require(child.result == -cast(long) Result.wouldBlock);
+    }
+    require(false);
+}
+
+private void processLifecycle() @nogc nothrow
+{
+    enum factory = bootstrapFactoryCapability;
+    enum executable = "/boot/child.elf";
+    require(spawnProcess(consoleCapability, executable).result == -cast(long) Result.denied);
+    require(invoke(Syscall.processSpawn, factory, 1, executable.length).result == -cast(long) Result.denied);
+    require(spawnProcess(factory, "/tmp/child.elf").result == -cast(long) Result.denied);
+    require(spawnProcess(factory, "/boot/../boot/child.elf").result == -cast(long) Result.invalid);
+    require(spawnProcess(factory, "/boot/missing.elf").result == -cast(long) Result.notFound);
+    require(spawnProcess(factory, "/etc/motd").result == -cast(long) Result.invalid);
+    auto first = spawnProcess(factory, executable);
+    auto second = spawnProcess(factory, executable);
+    require(first.result == 0 && second.result == 0 && first.word != second.word);
+    require(spawnProcess(factory, executable).result == -cast(long) Result.exhausted);
+    auto firstSource = offerEndpoint(first.word);
+    auto secondSource = offerEndpoint(second.word);
+    waitForChild(first.word, firstSource);
+    require(invoke(Syscall.capOffer, first.word, secondSource, Rights.read).result == -cast(long) Result.stale);
+    auto replacement = spawnProcess(factory, executable);
+    require(replacement.result == 0 && replacement.word != first.word
+            && cast(uint) replacement.word == cast(uint) first.word);
+    waitForChild(replacement.word, offerEndpoint(replacement.word));
+    waitForChild(second.word, secondSource);
+    write("PASS capability-scoped process spawn, wait and slot reuse\n");
+    write("PASS attenuated parent-to-child capability delegation and revocation\n");
+    auto orphan = spawnProcess(factory, executable);
+    require(orphan.result == 0 && offerEndpoint(orphan.word) != 0
+            && waitForFault(orphan.word).token == MemoryAccess.write);
+    write("PASS root task mediated anonymous faults from an independent child ELF\n");
 }
 
 private const(char)[] field(scope const(char)[] value) @nogc nothrow
@@ -153,7 +240,7 @@ private void showUname() @nogc nothrow
 
 extern (C) void user_main(ulong taskId) @nogc nothrow
 {
-    require(invoke(Syscall.abiVersion).result == nativeAbiVersion);
+    require(invoke(Syscall.abiVersion).result == nativeAbiVersion && taskId <= 2);
     foreach (iteration; 0 .. 4)
     {
         write("hello from isolated D user task\n");
@@ -174,6 +261,7 @@ extern (C) void user_main(ulong taskId) @nogc nothrow
     else
     {
         server();
+        processLifecycle();
         showUname();
         // An illegal instruction must reclaim this task without stopping the kernel.
         native_fault_probe();

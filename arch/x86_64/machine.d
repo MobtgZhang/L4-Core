@@ -2,10 +2,14 @@ module arch.x86_64.machine;
 import abi.bootinfo;
 import abi.native;
 import kernel.task.execution;
+import kernel.task.image : bootstrapStackTop, loadUserImage;
+import kernel.task.backing : ContextFrames;
+import arch.platform : finishOnKernelStack;
+import arch.target : userBase = bootstrapUserBase;
 import kernel.task.idle : waitForRunnable;
 import kernel.task.services : systemServices;
 import kernel.memory.virtual_ : MapFlags;
-import arch.x86_64.memory : updateUserPage;
+import arch.x86_64.memory : encodeUserPage, updateUserPage;
 import kernel.memory.physical;
 import kernel.memory.device;
 import drivers.uart.console;
@@ -25,7 +29,6 @@ extern (C) @nogc nothrow
     void isr_syscall();
     extern __gshared ulong[32] exception_entries;
     void isr_fatal();
-    extern __gshared ubyte user_program_begin, user_program_end;
     void arch_test_exit(uint code);
 }
 struct TablePointer
@@ -71,14 +74,14 @@ struct UserTask
 {
     ulong cr3, stack;
     Frame* frame;
-    bool alive;
     uint syscalls, ticks;
 }
 
-__gshared UserTask[2] tasks;
+__gshared UserTask[Execution.taskLimit] tasks;
 __gshared uint current, preemptions, ticks;
 __gshared bool isolationPassed;
 __gshared Execution execution;
+private __gshared ulong kernelRoot;
 
 // x86-64 page descriptors: bit 7 selects a 2 MiB PDE; NX requires EFER.NXE.
 private enum ulong present = 1;
@@ -117,23 +120,24 @@ void tables()
     load_tables(&gdtr, &idtr);
 }
 
-ulong page(ref PhysicalAllocator allocator, ulong count = 1)
+private ulong page(ref PhysicalAllocator allocator, ref ContextFrames backing, ulong count = 1)
 {
     ulong address;
-    if (allocator.allocate(count, address, 4096, 0x40000000) != Result.ok)
-        panic("low memory for page tables");
-    (cast(ubyte*) address)[0 .. cast(size_t)(4096 * count)] = 0;
+    backing.allocate(allocator, count, 0x40000000, address);
     return address;
 }
 
-void makeTask(ref PhysicalAllocator allocator, uint id)
+private ulong makeAddressSpace(ref PhysicalAllocator allocator, ref ContextFrames backing, out ulong userPt)
 {
-    ulong root = page(allocator), pdpt = page(allocator), kernelPd = page(allocator), userPd = page(allocator), userPt = page(
-            allocator);
+    ulong root = page(allocator, backing), pdpt = page(allocator, backing), kernelPd = page(allocator, backing);
+    ulong userPd = page(allocator, backing);
+    userPt = page(allocator, backing);
+    if (!root || !pdpt || !kernelPd || !userPd || !userPt)
+        return 0;
     auto pml4 = cast(ulong*) root;
     pml4[0] = pdpt | userTable;
     (cast(ulong*) pdpt)[0] = kernelPd | present | writable;
-    (cast(ulong*) pdpt)[1] = userPd | userTable;
+    (cast(ulong*) pdpt)[userBase >> 30] = userPd | userTable;
     for (uint i; i < 512; ++i)
         (cast(ulong*) kernelPd)[i] = cast(ulong) i * 0x200000 | present | writable | largePage;
     (cast(ulong*) userPd)[0] = userPt | userTable;
@@ -146,41 +150,56 @@ void makeTask(ref PhysicalAllocator allocator, uint id)
             if (topIndex >= 256)
                 panic("PCI aperture exceeds bootstrap x86 address width");
             if (!(pml4[topIndex] & present))
-                pml4[topIndex] = page(allocator) | present | writable;
+            {
+                auto table = page(allocator, backing);
+                if (!table)
+                    return 0;
+                pml4[topIndex] = table | present | writable;
+            }
             auto directory = cast(ulong*)(pml4[topIndex] & 0x000ffffffffff000UL);
             ulong upper = (address >> 30) & 511;
             if (!(directory[upper] & present))
-                directory[upper] = page(allocator) | present | writable;
+            {
+                auto table = page(allocator, backing);
+                if (!table)
+                    return 0;
+                directory[upper] = table | present | writable;
+            }
             auto entries = cast(ulong*)(directory[upper] & 0x000ffffffffff000UL);
             ulong slot = (address >> 21) & 511;
             if (entries[slot] & userAccessible)
                 panic("PCI MMIO overlaps user aperture");
             entries[slot] = address | present | writable | largePage | noExecute | (1UL << 4) | (1UL << 3);
         }
-    ulong code = page(allocator, 4), stack = page(allocator);
-    auto length = cast(size_t)(&user_program_end - &user_program_begin);
-    if (length > 16384)
-        panic("user code page too small");
-    (cast(ubyte*) code)[0 .. length] = (&user_program_begin)[0 .. length];
-    foreach (index; 0 .. 4)
-        (cast(ulong*) userPt)[index] = (code + index * 4096) | present | userAccessible; // RX, user.
-    (cast(ulong*) userPt)[8] = stack | userTable | noExecute; // Pages 4..7 remain unmapped guards.
+    return root;
+}
+
+private Result makeTask(ref PhysicalAllocator allocator, uint id)
+{
+    auto backing = &execution.backing[id];
+    ulong userPt;
+    auto root = makeAddressSpace(allocator, *backing, userPt);
+    auto stack = root ? page(allocator, *backing, 4) : 0;
+    if (!stack)
+        return Result.exhausted;
     auto memory = &execution.memory[id];
-    memory.initialize(&allocator, &updateUserPage, root, userPt, 0x40000000 + 0x10000, 0x40000000);
-    if (memory.track(0x40000000, code, 4, MapFlags.read | MapFlags.execute) != Result.ok
-            || memory.track(0x40008000, stack, 1, MapFlags.read | MapFlags.write) != Result.ok)
-        panic("initial user memory ownership");
+    memory.initialize(&allocator, &updateUserPage, root, userPt, userBase + 0x10000, 0x40000000);
+    ulong entry;
+    auto result = loadUserImage(allocator, *memory, &encodeUserPage, entry);
+    if (result != Result.ok)
+        return result;
+    tasks[id] = UserTask.init;
     tasks[id].cr3 = root;
-    tasks[id].stack = page(allocator, 4) + 4 * 4096;
+    tasks[id].stack = stack + 4 * 4096;
     tasks[id].frame = cast(Frame*)(tasks[id].stack - Frame.sizeof);
     *tasks[id].frame = Frame.init;
-    tasks[id].frame.rip = 0x40000000;
-    tasks[id].frame.rsp = 0x40009000;
+    tasks[id].frame.rip = entry;
+    tasks[id].frame.rsp = userBase + bootstrapStackTop;
     tasks[id].frame.cs = 0x23;
     tasks[id].frame.ss = 0x1b;
     tasks[id].frame.rflags = 0x202;
     tasks[id].frame.r12 = id + 1;
-    tasks[id].alive = true;
+    return Result.ok;
 }
 
 void timer()
@@ -203,12 +222,17 @@ void timer()
 
 void runUsers(ref PhysicalAllocator allocator, BootInfo* info)
 {
-    if (execution.initialize(&systemServices) != Result.ok)
+    if (execution.initialize(&systemServices, &makeTask) != Result.ok)
         panic("initial task policy");
     tables();
-    makeTask(allocator, 0);
-    makeTask(allocator, 1);
+    ContextFrames kernelBacking;
+    ulong unusedLeaf;
+    kernelRoot = makeAddressSpace(allocator, kernelBacking, unusedLeaf);
+    if (!kernelRoot)
+        panic("kernel page tables");
     execution.beginResourceAccounting(allocator);
+    if (makeTask(allocator, 0) != Result.ok || makeTask(allocator, 1) != Result.ok)
+        panic("bootstrap user task creation");
     // Firmware may place its stack beyond our low identity map: switch directly to a private stack.
     line("PASS x86-64 two hardware address spaces prepared (RX code, RW NX stacks)");
     line("PASS x86-64 exceptions and syscall gate installed");
@@ -222,13 +246,15 @@ extern (C) void enter_task(ulong cr3, Frame* frame);
 
 Frame* schedule(Frame* saved)
 {
+    execution.reapInactive(current);
     tasks[current].frame = saved;
     uint next = execution.next(current);
     if (next == uint.max)
         next = waitForRunnable(execution, current);
     if (next == uint.max)
     {
-        finish();
+        finishOnKernelStack();
+        panic("kernel finish returned");
     }
     current = next;
     Completion completion;
@@ -243,8 +269,10 @@ Frame* schedule(Frame* saved)
     return tasks[current].frame;
 }
 
-void finish()
+extern (C) void kernel_users_finished()
 {
+    load_cr3(kernelRoot);
+    execution.reapInactive(uint.max);
     if (!isolationPassed || !tasks[0].syscalls || !tasks[1].syscalls || !preemptions || !tasks[0].ticks || !tasks[1]
             .ticks)
         panic("userspace/preemption/isolation test incomplete");
@@ -253,6 +281,8 @@ void finish()
     if (!execution.resourcesReclaimed())
         panic("user memory and file exit reclamation");
     line("PASS user anonymous memory and file handles reclaimed on exit");
+    line("PASS user image and stack frames reclaimed on exit");
+    line("PASS task page tables and kernel stacks reclaimed on exit");
     line("PASS capability-checked cross-address-space IPC call/reply and timeout");
     line("PASS ring 3 syscalls from both address spaces");
     write("PASS timer preemption switches=");
@@ -272,13 +302,12 @@ extern (C) Frame* interrupt_dispatch(Frame* frame, uint vector)
         ++tasks[current].ticks;
         execution.tick();
         port_out(0x20, 0x20);
-        if (tasks[current ^ 1].alive)
+        if (execution.hasPeer(current))
             ++preemptions;
         return schedule(frame);
     }
     ++tasks[current].syscalls;
     execution.invoke(current, frame.rax, frame.rdi, frame.rsi, frame.rdx);
-    tasks[current].alive = execution.alive(current);
     return schedule(frame);
 }
 
@@ -294,8 +323,14 @@ extern (C) Frame* exception_dispatch(ulong* saved, ulong address)
     if (vector == 14)
     {
         uint access = error & 16 ? MapFlags.execute : error & 2 ? MapFlags.write : MapFlags.read;
-        if (!(error & 1) && execution.memory[current].fault(address, access) == Result.ok)
-            return frame;
+        if (!(error & 1))
+        {
+            auto result = execution.handleUserFault(current, address, access);
+            if (result == Result.ok)
+                return frame;
+            if (result == Result.wouldBlock)
+                return schedule(frame);
+        }
         if (address == 0x02000000 && (error & 7) == 7 && current == 0)
         {
             isolationPassed = true;
@@ -306,7 +341,6 @@ extern (C) Frame* exception_dispatch(ulong* saved, ulong address)
     }
     else
         line("PASS user CPU exception contained to its task");
-    tasks[current].alive = false;
     execution.stopFault(current);
     return schedule(frame);
 }

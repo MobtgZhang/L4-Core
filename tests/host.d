@@ -3,6 +3,7 @@ import tests.contracts;
 import kernel.smp.manager;
 import boot.common.elf;
 import abi.native;
+import kernel.task.image : bootstrapImageBytes, inspectBootstrapImage;
 import core.stdc.stdio : printf;
 
 alias Worker = extern (C) void* function(void*) @nogc nothrow;
@@ -66,6 +67,27 @@ extern (C) int main() @nogc nothrow
     ElfPlan plan;
     if (inspectElf(image[], plan) != Result.ok)
         ++failures;
+    if (inspectBootstrapImage(image[], h.entry, plan) != Result.ok
+            || inspectBootstrapImage(image[], h.entry - 4096, plan) != Result.ok
+            || inspectBootstrapImage(image[], h.entry + 4096, plan) != Result.unsupported)
+        ++failures;
+    h.programCount = 3;
+    ph[1] = ProgramHeader(1, 4, 0, h.entry + 4096, h.entry + 4096, 4096, 4096, 4096);
+    ph[2] = ProgramHeader(1, 6, 0, h.entry + 8192, h.entry + 8192, 64, 8192, 4096);
+    if (inspectBootstrapImage(image[], h.entry, plan) != Result.ok || plan.count != 3)
+        ++failures;
+    ph[2].virtual_ = ph[2].physical = h.entry + bootstrapImageBytes;
+    if (inspectBootstrapImage(image[], h.entry, plan) != Result.unsupported)
+        ++failures;
+    h.programCount = 1;
+    ph.flags = 6;
+    if (inspectBootstrapImage(image[], h.entry, plan) == Result.ok)
+        ++failures;
+    ph.flags = 5;
+    ph.memorySize = bootstrapImageBytes + 1;
+    if (inspectBootstrapImage(image[], h.entry, plan) != Result.unsupported)
+        ++failures;
+    ph.memorySize = 4096;
     ph.fileSize = 4097;
     if (inspectElf(image[], plan) != Result.invalid)
         ++failures;

@@ -12,6 +12,7 @@ import servers.vfs.service;
 import servers.vfs.initrd;
 import servers.device_manager.service;
 import kernel.task.services;
+import kernel.task.image : stageUserImage;
 import servers.storage.service;
 
 __gshared PhysicalAllocator physical;
@@ -28,6 +29,28 @@ private void mirrorConsole(const(ubyte)[] bytes) @nogc nothrow
     display.writeConsole(bytes);
 }
 
+private void initializeDisplay(const BootInfo* info) @nogc nothrow
+{
+    if (display.initialize(info) == Result.ok && display.showBoot() == Result.ok
+            && retainDeviceWindow(display.physicalAddress, 1024 * 768 * 4) == Result.ok)
+    {
+        consoleMirror = &mirrorConsole;
+        line("PASS native VGA mode programmed after ExitBootServices");
+        line("PASS native VGA framebuffer readback");
+        return;
+    }
+    if (display.screen.attach(info.framebuffer, info.framebufferSize, info.width,
+            info.height, info.pixelsPerLine, info.pixelFormat) == Result.ok
+            && display.showBoot(true) == Result.ok
+            && retainDeviceWindow(info.framebuffer, cast(ulong) info.pixelsPerLine * info.height * 4) == Result.ok)
+    {
+        consoleMirror = &mirrorConsole;
+        line("Console uses the UEFI framebuffer handoff");
+        return;
+    }
+    line("Console uses serial only");
+}
+
 extern (C) void kernel_main(BootInfo* info) @nogc nothrow
 {
     line("D-L4 KERNEL ENTER");
@@ -38,16 +61,7 @@ extern (C) void kernel_main(BootInfo* info) @nogc nothrow
     write(" kernel=");
     hex(info.kernelBase);
     write("\n");
-    auto displayResult = display.initialize(info);
-    if (displayResult != Result.ok)
-        panic("native VGA display initialization");
-    if (display.showBoot() != Result.ok)
-        panic("native VGA framebuffer readback");
-    if (retainDeviceWindow(display.physicalAddress, 1024 * 768 * 4) != Result.ok)
-        panic("retain native console framebuffer");
-    consoleMirror = &mirrorConsole;
-    line("PASS native VGA mode programmed after ExitBootServices");
-    line("PASS native VGA framebuffer readback");
+    initializeDisplay(info);
     if (physical.initialize(info) != Result.ok)
         panic("physical memory map");
     write("PMM available pages=");
@@ -94,6 +108,9 @@ extern (C) void kernel_main(BootInfo* info) @nogc nothrow
     line("PASS VirtIO PCI block device initialized");
     line("PASS managed block driver resource ownership");
     storageTest(storage, rootfs);
+    if (stageUserImage(&rootfs.readRoot, "/boot/init.elf") != Result.ok)
+        panic("bootstrap user ELF from root filesystem");
+    line("PASS bootstrap user ELF validated and loaded from EXT4");
     if (rootfs.mountMemory("/tmp") != Result.ok)
         panic("writable RAM mount");
     systemServices.filesystem = &rootfs;

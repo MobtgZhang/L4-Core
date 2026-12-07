@@ -18,6 +18,7 @@ import tests.video : videoContracts;
 alias Report = void function(const(char)[]) @nogc nothrow;
 __gshared PhysicalAllocator allocator;
 __gshared CapabilitySpace caps;
+private __gshared CapabilitySpace recipientCaps;
 __gshared Scheduler scheduler;
 __gshared Vfs fs;
 __gshared SmpManager smp;
@@ -93,6 +94,22 @@ uint contracts(Report report) @nogc nothrow
     check(caps.create(43, ObjectKind.frame, Rights.read, replacement) == Result.ok && replacement != root, "FAIL cap generation");
     check(caps.lookup(root, 0, slot) == Result.stale, "FAIL cap stale reuse");
     check(caps.lookup(0x1000000ff, 0, slot) == Result.stale, "FAIL cap forged");
+    ulong sibling, remote, remoteChild, reused;
+    check(caps.create(44, ObjectKind.frame, Rights.all, root) == Result.ok
+            && caps.derive(root, Rights.read, sibling) == Result.ok, "FAIL cap delegation root");
+    check(caps.deriveTo(root, Rights.read | Rights.grant, recipientCaps, remote) == Result.ok
+            && recipientCaps.derive(remote, Rights.read, remoteChild) == Result.ok,
+        "FAIL cross-space derivation");
+    check(recipientCaps.lookup(remote, Rights.write, slot) == Result.denied, "FAIL cross-space attenuation");
+    recipientCaps.clear();
+    check(recipientCaps.lookup(remote, 0, slot) == Result.stale
+            && caps.lookup(sibling, Rights.read, slot) == Result.ok, "FAIL cap recipient cleanup");
+    check(caps.deriveTo(root, Rights.read | Rights.grant, recipientCaps, reused) == Result.ok
+            && reused != remote && recipientCaps.derive(reused, Rights.read, remoteChild) == Result.ok,
+        "FAIL cap recipient reuse");
+    check(caps.revoke(root) == Result.ok && recipientCaps.lookup(reused, 0, slot) == Result.stale
+            && recipientCaps.lookup(remoteChild, 0, slot) == Result.stale
+            && caps.lookup(sibling, 0, slot) == Result.stale, "FAIL cross-space revocation");
     report("PASS capability contracts");
 
     scheduler = Scheduler.init;

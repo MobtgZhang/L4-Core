@@ -5,6 +5,13 @@ import servers.device_manager.service : Resource, ResourceKind;
 import drivers.uart.console : line;
 
 extern (C) void arch_test_exit(uint code) @nogc nothrow;
+extern (C) void finish_on_stack(ubyte* stack) @nogc nothrow;
+align(16) private __gshared ubyte[16 * 1024] finishStack;
+
+void finishOnKernelStack() @nogc nothrow
+{
+    finish_on_stack(finishStack.ptr + finishStack.length);
+}
 
 // The only architecture selection point used by generic kernel initialization.
 version (X86_64)

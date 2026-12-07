@@ -10,6 +10,7 @@
       "-mattr=-sse,-sse2,-mmx"
     ],
     "assembler_flags": [],
+    "user_c_flags": ["-march=x86-64", "-mgeneral-regs-only"],
     "kernel_assembly": [
       "entry.S",
       "privilege.S",
@@ -40,6 +41,7 @@
     "user_base": "0x100000000",
     "compiler_flags": [],
     "assembler_flags": [],
+    "user_c_flags": ["-march=armv8-a", "-mgeneral-regs-only"],
     "kernel_assembly": [
       "entry.S",
       "privilege.S"
@@ -66,9 +68,10 @@
       "-mattr=+m,+a,+f,+d,+c"
     ],
     "assembler_flags": [
-      "-march=rv64imafdc",
+      "-march=rv64imafdc_zifencei",
       "-mabi=lp64d"
     ],
+    "user_c_flags": ["-march=rv64imafdc_zifencei", "-mabi=lp64d", "-mcmodel=medany"],
     "kernel_assembly": [
       "entry.S",
       "privilege.S"
@@ -96,6 +99,7 @@
       "-mattr=+d,-lsx,-lasx"
     ],
     "assembler_flags": [],
+    "user_c_flags": ["-march=la64v1.0", "-mno-lsx", "-mno-lasx"],
     "kernel_assembly": [
       "entry.S",
       "privilege.S"

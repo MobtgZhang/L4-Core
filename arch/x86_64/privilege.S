@@ -323,11 +323,6 @@ read_msr:
 read_cr3:
     mov %cr3, %rax
     ret
-.global user_program_begin, user_program_end
-.balign 4096
-user_program_begin:
-    .incbin "build/x86_64/user.bin"
-user_program_end:
 .section .note.GNU-stack,"",@progbits
 .text
 .global enter_task
@@ -335,6 +330,11 @@ enter_task:
     mov %rsi, %rsp
     mov %rdi, %cr3
     jmp context_restore
+.global finish_on_stack
+finish_on_stack:
+    mov %rdi, %rsp
+    call kernel_users_finished
+    jmp arch_halt
 .text
 .global timestamp
 timestamp:

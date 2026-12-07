@@ -80,6 +80,29 @@ a64_switch:
     dsb ish
     isb
     ret
+.global a64_sync_executable
+a64_sync_executable:
+    mrs x2, ctr_el0
+    ubfx x2, x2, #16, #4
+    mov x3, #4
+    lsl x3, x3, x2
+    add x1, x0, x1
+    sub x2, x3, #1
+    bic x0, x0, x2
+1:  dc cvau, x0
+    add x0, x0, x3
+    cmp x0, x1
+    b.lo 1b
+    dsb ish
+    ic iallu
+    dsb ish
+    isb
+    ret
+.global finish_on_stack
+finish_on_stack:
+    mov sp, x0
+    bl kernel_users_finished
+    b arch_halt
 .global a64_timer
 a64_timer:
     mrs x0, cntfrq_el0
@@ -152,6 +175,9 @@ a64_enter:
     orr x9, x9, #0x1000
     msr sctlr_el1, x9
     isb
+    ic iallu
+    dsb sy
+    isb
     mov sp, x20
 a64_restore:
     ldr x9, [sp, #248]
@@ -178,11 +204,6 @@ a64_restore:
     ldr x30, [sp, #240]
     add sp, sp, #272
     eret
-.global user_program_begin, user_program_end
-.balign 4096
-user_program_begin:
-    .incbin "build/aarch64/user.bin"
-user_program_end:
 .section .note.GNU-stack,"",%progbits
 .text
 .balign 4

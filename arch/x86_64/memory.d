@@ -5,7 +5,7 @@ import core.volatile : volatileStore;
 
 extern (C) void load_cr3(ulong root) @nogc nothrow;
 
-void updateUserPage(ulong root, ulong leaf, ulong index, ulong physical, uint flags) @nogc nothrow
+ulong encodeUserPage(ulong physical, uint flags) @nogc nothrow
 {
     ulong descriptor;
     if (physical)
@@ -16,6 +16,11 @@ void updateUserPage(ulong root, ulong leaf, ulong index, ulong physical, uint fl
         if (!(flags & MapFlags.execute))
             descriptor |= 1UL << 63;
     }
-    volatileStore(cast(ulong*) leaf + index, descriptor);
+    return descriptor;
+}
+
+void updateUserPage(ulong root, ulong leaf, ulong index, ulong physical, uint flags) @nogc nothrow
+{
+    volatileStore(cast(ulong*) leaf + index, encodeUserPage(physical, flags));
     load_cr3(root);
 }

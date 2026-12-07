@@ -2,10 +2,14 @@ module arch.aarch64.machine;
 import abi.bootinfo;
 import abi.native;
 import kernel.task.execution;
+import kernel.task.image : bootstrapStackTop, loadUserImage;
+import kernel.task.backing : ContextFrames;
+import arch.platform : finishOnKernelStack;
+import arch.target : userBase = bootstrapUserBase;
 import kernel.task.idle : waitForRunnable;
 import kernel.task.services : systemServices;
 import kernel.memory.virtual_ : MapFlags;
-import arch.aarch64.memory : updateUserPage;
+import arch.aarch64.memory : encodeUserPage, updateUserPage;
 import kernel.memory.physical;
 import kernel.memory.device;
 import kernel.main : panic;
@@ -17,10 +21,10 @@ extern (C) @nogc nothrow
     void a64_vectors();
     void a64_enter(ulong root, Frame* frame);
     void a64_switch(ulong root);
+    void a64_sync_executable(ulong physical, ulong bytes);
     void a64_timer();
     ulong a64_level();
     void arch_test_exit(uint code);
-    extern __gshared ubyte user_program_begin, user_program_end;
 }
 struct Frame
 {
@@ -32,57 +36,62 @@ struct UserTask
 {
     ulong root;
     Frame* frame;
-    bool alive;
     uint syscalls, ticks;
 }
 
-__gshared UserTask[2] tasks;
+__gshared UserTask[Execution.taskLimit] tasks;
 __gshared uint current, preemptions;
 __gshared bool isolationPassed;
 __gshared Execution execution;
+private __gshared ulong kernelRoot;
 // Stage-1 descriptors with 4 KiB granules. MAIR index 0 is normal WB RAM;
 // index 1 is device nGnRnE. PXN and UXN independently control execute access.
 private enum ulong blockDescriptor = 1;
 private enum ulong tableOrPage = 3;
 private enum ulong deviceMemory = 1UL << 2;
-private enum ulong userAccessible = 1UL << 6;
-private enum ulong readOnly = 1UL << 7;
 private enum ulong innerShareable = 3UL << 8;
 private enum ulong accessFlag = 1UL << 10;
 private enum ulong privilegedExecuteNever = 1UL << 53;
 private enum ulong userExecuteNever = 1UL << 54;
-private enum ulong userPage = tableOrPage | userAccessible | innerShareable | accessFlag;
 
 @nogc nothrow:
-private ulong page(ref PhysicalAllocator allocator, ulong pages = 1)
+private ulong page(ref PhysicalAllocator allocator, ref ContextFrames backing, ulong pages = 1)
 {
     ulong address;
-    if (allocator.allocate(pages, address) != Result.ok)
-        panic("AArch64 page allocation");
-    (cast(ubyte*) address)[0 .. cast(size_t)(pages * 4096)] = 0;
+    backing.allocate(allocator, pages, 0x80000000, address);
     return address;
 }
 
-private void makeTask(ref PhysicalAllocator allocator, uint index)
+private ulong makeAddressSpace(ref PhysicalAllocator allocator, ref ContextFrames backing, out ulong leaf)
 {
-    ulong root = page(allocator), middle = page(allocator), leaf = page(allocator);
+    ulong root = page(allocator, backing), middle = page(allocator, backing);
+    leaf = page(allocator, backing);
+    ulong top = page(allocator, backing);
+    if (!root || !middle || !leaf || !top)
+        return 0;
     (cast(ulong*) root)[0] = blockDescriptor | deviceMemory | accessFlag | privilegedExecuteNever | userExecuteNever; // Device nGnRnE, supervisor, PXN UXN.
     (cast(ulong*) root)[1] = 0x40000000UL | blockDescriptor | innerShareable | accessFlag | userExecuteNever; // Supervisor RAM block, EL0 execute never.
-    (cast(ulong*) root)[4] = middle | tableOrPage;
+    (cast(ulong*) root)[userBase >> 30] = middle | tableOrPage;
     (cast(ulong*) middle)[0] = leaf | tableOrPage;
     // A 48-bit top level also covers virt's PCI high-MMIO aperture above
     // 512 GiB. Firmware may place modern VirtIO BARs in that aperture.
-    ulong top = page(allocator);
     (cast(ulong*) top)[0] = root | tableOrPage;
     foreach (window; deviceWindows[0 .. deviceWindowCount])
         for (ulong address = window.base & ~0x3fffffffUL; address < window.base + window.bytes; address += 0x40000000)
         {
+            if (address == 0x40000000)
+                continue;
             ulong topIndex = address >> 39;
             if (topIndex >= 512)
                 panic("PCI aperture exceeds AArch64 address width");
             auto topEntries = cast(ulong*) top;
             if (!topEntries[topIndex])
-                topEntries[topIndex] = page(allocator) | tableOrPage;
+            {
+                auto table = page(allocator, backing);
+                if (!table)
+                    return 0;
+                topEntries[topIndex] = table | tableOrPage;
+            }
             auto directory = cast(ulong*)(topEntries[topIndex] & 0x0000fffffffff000UL);
             ulong slot = (address >> 30) & 511;
             if ((directory[slot] & 3) == tableOrPage)
@@ -90,25 +99,30 @@ private void makeTask(ref PhysicalAllocator allocator, uint index)
             directory[slot] = address | blockDescriptor | deviceMemory | accessFlag
                 | privilegedExecuteNever | userExecuteNever;
         }
-    ulong code = page(allocator, 4), stack = page(allocator), kstack = page(allocator, 4) + 16384;
-    auto length = cast(size_t)(&user_program_end - &user_program_begin);
-    if (length > 16384)
-        panic("user code size");
-    (cast(ubyte*) code)[0 .. length] = (&user_program_begin)[0 .. length];
-    foreach (pageIndex; 0 .. 4)
-        (cast(ulong*) leaf)[pageIndex] = (code + pageIndex * 4096) | userPage | readOnly | privilegedExecuteNever; // EL0 RX, EL1 PXN.
-    (cast(ulong*) leaf)[8] = stack | userPage | privilegedExecuteNever | userExecuteNever; // EL0 RW, PXN UXN.
+    return top;
+}
+
+private Result makeTask(ref PhysicalAllocator allocator, uint index)
+{
+    auto backing = &execution.backing[index];
+    ulong leaf;
+    auto top = makeAddressSpace(allocator, *backing, leaf);
+    auto stack = top ? page(allocator, *backing, 4) : 0;
+    if (!stack)
+        return Result.exhausted;
     auto memory = &execution.memory[index];
-    memory.initialize(&allocator, &updateUserPage, top, leaf, 0x100000000 + 0x10000, ulong.max);
-    if (memory.track(0x100000000, code, 4, MapFlags.read | MapFlags.execute) != Result.ok
-            || memory.track(0x100008000, stack, 1, MapFlags.read | MapFlags.write) != Result.ok)
-        panic("initial user memory ownership");
-    auto frame = cast(Frame*)(kstack - Frame.sizeof);
+    memory.initialize(&allocator, &updateUserPage, top, leaf, userBase + 0x10000, 0x80000000);
+    ulong entry;
+    auto result = loadUserImage(allocator, *memory, &encodeUserPage, entry, &a64_sync_executable);
+    if (result != Result.ok)
+        return result;
+    auto frame = cast(Frame*)(stack + 16384 - Frame.sizeof);
     *frame = Frame.init;
-    frame.pc = 0x100000000;
-    frame.sp = 0x100009000;
+    frame.pc = entry;
+    frame.sp = userBase + bootstrapStackTop;
     frame.x[19] = index + 1;
-    tasks[index] = UserTask(top, frame, true, 0, 0);
+    tasks[index] = UserTask(top, frame, 0, 0);
+    return Result.ok;
 }
 
 private void timer()
@@ -125,13 +139,18 @@ private void timer()
 
 void runUsers(ref PhysicalAllocator allocator, BootInfo* info)
 {
-    if (execution.initialize(&systemServices) != Result.ok)
+    if (execution.initialize(&systemServices, &makeTask) != Result.ok)
         panic("initial task policy");
     if (a64_level() != 4)
         panic("AArch64 expects firmware EL1");
-    makeTask(allocator, 0);
-    makeTask(allocator, 1);
+    ContextFrames kernelBacking;
+    ulong unusedLeaf;
+    kernelRoot = makeAddressSpace(allocator, kernelBacking, unusedLeaf);
+    if (!kernelRoot)
+        panic("kernel page tables");
     execution.beginResourceAccounting(allocator);
+    if (makeTask(allocator, 0) != Result.ok || makeTask(allocator, 1) != Result.ok)
+        panic("bootstrap user task creation");
     timer();
     line("PASS AArch64 page tables, EL0 contexts and GICv2 timer prepared");
     a64_enter(tasks[0].root, tasks[0].frame);
@@ -139,27 +158,15 @@ void runUsers(ref PhysicalAllocator allocator, BootInfo* info)
 
 private Frame* schedule(Frame* saved)
 {
+    execution.reapInactive(current);
     tasks[current].frame = saved;
     uint next = execution.next(current);
     if (next == uint.max)
         next = waitForRunnable(execution, current);
     if (next == uint.max)
     {
-        if (!isolationPassed || !preemptions || !tasks[0].syscalls || !tasks[1].syscalls || !tasks[0].ticks || !tasks[1]
-                .ticks)
-            panic("AArch64 userspace tests incomplete");
-        if (!execution.testsPassed())
-            panic("capability IPC hardware tests incomplete");
-        if (!execution.resourcesReclaimed())
-            panic("user memory and file exit reclamation");
-        line("PASS user anonymous memory and file handles reclaimed on exit");
-        line("PASS capability-checked cross-address-space IPC call/reply and timeout");
-        line("PASS EL0 syscalls from both address spaces");
-        write("PASS timer preemption switches=");
-        hex(preemptions);
-        write("\n");
-        line("BOOT TEST PASS");
-        arch_test_exit(0x10);
+        finishOnKernelStack();
+        panic("kernel finish returned");
     }
     current = next;
     Completion completion;
@@ -171,6 +178,28 @@ private Frame* schedule(Frame* saved)
     }
     a64_switch(tasks[current].root);
     return tasks[current].frame;
+}
+
+extern (C) void kernel_users_finished()
+{
+    a64_switch(kernelRoot);
+    execution.reapInactive(uint.max);
+    if (!isolationPassed || !preemptions || !tasks[0].syscalls || !tasks[1].syscalls || !tasks[0].ticks || !tasks[1].ticks)
+        panic("AArch64 userspace tests incomplete");
+    if (!execution.testsPassed())
+        panic("capability IPC hardware tests incomplete");
+    if (!execution.resourcesReclaimed())
+        panic("user memory and file exit reclamation");
+    line("PASS user anonymous memory and file handles reclaimed on exit");
+    line("PASS user image and stack frames reclaimed on exit");
+    line("PASS task page tables and kernel stacks reclaimed on exit");
+    line("PASS capability-checked cross-address-space IPC call/reply and timeout");
+    line("PASS EL0 syscalls from both address spaces");
+    write("PASS timer preemption switches=");
+    hex(preemptions);
+    write("\n");
+    line("BOOT TEST PASS");
+    arch_test_exit(0x10);
 }
 
 extern (C) Frame* a64_dispatch(Frame* frame, ulong irq, ulong esr, ulong address)
@@ -187,7 +216,7 @@ extern (C) Frame* a64_dispatch(Frame* frame, ulong irq, ulong esr, ulong address
         volatileStore(cpu + 0x10 / 4, acknowledged);
         ++tasks[current].ticks;
         execution.tick();
-        if (tasks[current ^ 1].alive)
+        if (execution.hasPeer(current))
             ++preemptions;
         return schedule(frame);
     }
@@ -197,8 +226,14 @@ extern (C) Frame* a64_dispatch(Frame* frame, ulong irq, ulong esr, ulong address
         uint access = exceptionClass == 0x20 ? MapFlags.execute : esr & 64 ? MapFlags.write : MapFlags.read;
         // DFSC/IFSC 4..7 denote translation faults; permission faults must not
         // be reinterpreted as anonymous page allocation requests.
-        if ((esr & 0x3c) == 4 && execution.memory[current].fault(address, access) == Result.ok)
-            return frame;
+        if ((esr & 0x3c) == 4)
+        {
+            auto result = execution.handleUserFault(current, address, access);
+            if (result == Result.ok)
+                return frame;
+            if (result == Result.wouldBlock)
+                return schedule(frame);
+        }
         if (address == 0x48000000 && (esr & 64) && current == 0)
         {
             isolationPassed = true;
@@ -206,7 +241,6 @@ extern (C) Frame* a64_dispatch(Frame* frame, ulong irq, ulong esr, ulong address
         }
         else
             line("User task terminated: invalid memory access");
-        tasks[current].alive = false;
         execution.stopFault(current);
         return schedule(frame);
     }
@@ -218,13 +252,11 @@ extern (C) Frame* a64_dispatch(Frame* frame, ulong irq, ulong esr, ulong address
         hex(address);
         write("\n");
         line("PASS user CPU exception contained to its task");
-        tasks[current].alive = false;
         execution.stopFault(current);
         return schedule(frame);
     }
     ++tasks[current].syscalls;
     execution.invoke(current, frame.x[8], frame.x[0], frame.x[1], frame.x[2]);
-    tasks[current].alive = execution.alive(current);
     return schedule(frame);
 }
 

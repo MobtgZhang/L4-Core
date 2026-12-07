@@ -65,7 +65,14 @@ la_exception:
 la_switch:
     csrwr $a0, 0x19
     invtlb 0, $zero, $zero
+    dbar 0
+    ibar 0
     jr $ra
+.global finish_on_stack
+finish_on_stack:
+    move $sp, $a0
+    bl kernel_users_finished
+    b arch_halt
 .global la_enter
 la_enter:
     # a0=root, a1=frame. Firmware stack is no longer used after this point.
@@ -92,6 +99,8 @@ la_enter:
     li.w $t0, 0xb0
     csrwr $t0, 0
     invtlb 0, $zero, $zero
+    dbar 0
+    ibar 0
     move $sp, $a1
 la_restore:
     ld.d $t0, $sp, 256
@@ -153,11 +162,6 @@ la_frequency:
     srli.d $t1, $t1, 16
     div.du $a0, $a0, $t1
     jr $ra
-.global user_program_begin, user_program_end
-.balign 4096
-user_program_begin:
-    .incbin "build/loongarch64/user.bin"
-user_program_end:
 .balign 4
 .global la_time
 la_time:

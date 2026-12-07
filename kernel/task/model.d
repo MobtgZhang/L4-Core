@@ -9,6 +9,7 @@ enum ThreadState : ubyte
     sending,
     receiving,
     replying,
+    faulting,
     stopped
 }
 

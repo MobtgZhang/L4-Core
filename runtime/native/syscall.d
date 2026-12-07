@@ -51,6 +51,11 @@ long open(scope const(char)[] path, uint mode = FileMode.read) @nogc nothrow
     return invoke(Syscall.fileOpen, cast(ulong) path.ptr, path.length, mode).result;
 }
 
+Reply spawnProcess(ulong factory, scope const(char)[] path) @nogc nothrow
+{
+    return invoke(Syscall.processSpawn, factory, cast(ulong) path.ptr, path.length);
+}
+
 long read(ulong handle, ubyte[] buffer) @nogc nothrow
 {
     return invoke(Syscall.fileRead, handle, cast(ulong) buffer.ptr, buffer.length).result;

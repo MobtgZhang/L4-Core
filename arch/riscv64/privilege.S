@@ -51,6 +51,7 @@ riscv_trap:
 riscv_enter:
     csrw satp, a1
     sfence.vma
+    fence.i
     mv sp, a0
 riscv_restore:
     ld t0, 256(sp)
@@ -101,7 +102,13 @@ riscv_install:
 riscv_satp:
     csrw satp, a0
     sfence.vma
+    fence.i
     ret
+.global finish_on_stack
+finish_on_stack:
+    mv sp, a0
+    call kernel_users_finished
+    j arch_halt
 .global riscv_timer
 riscv_timer:
     rdtime a0
@@ -111,11 +118,6 @@ riscv_timer:
     li a6, 0
     ecall
     ret
-.global user_program_begin, user_program_end
-.balign 4096
-user_program_begin:
-    .incbin "build/riscv64/user.bin"
-user_program_end:
 .section .note.GNU-stack,"",@progbits
 .text
 .balign 4
