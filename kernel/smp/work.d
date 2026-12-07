@@ -2,22 +2,19 @@ module kernel.smp.work;
 
 import abi.native;
 import core.atomic : atomicLoad, atomicStore, cas, MemoryOrder;
+import kernel.sync : SpinLock;
 
 alias WorkFunction = Result function(uint cpu, ulong argument, out ulong output) @nogc nothrow;
 extern (C) alias Relax = void function() @nogc nothrow;
 
 enum WorkState : uint { offline, idle, preparing, queued, running, completed, stopping, stopped }
 
-/** One bounded mailbox per auxiliary CPU. A serialized producer owns submission
- * and collection; each CPU is its mailbox's sole consumer. The completion's
- * release/acquire edge publishes all job writes. Arguments must outlive the
- * ticket, including when a caller stops waiting; an active job is not cancelled.
- */
 struct WorkPool
 {
     private struct Mailbox
     {
         shared uint state;
+        SpinLock coordinator;
         ulong ticket, argument, output;
         WorkFunction function_;
         Result result;
@@ -51,6 +48,8 @@ struct WorkPool
         if (!cpu || cpu >= mailboxes.length || function_ is null)
             return Result.invalid;
         auto mailbox = &mailboxes[cpu];
+        mailbox.coordinator.lock();
+        scope (exit) mailbox.coordinator.unlock();
         if (!cas(&mailbox.state, cast(uint) WorkState.idle, cast(uint) WorkState.preparing))
             return Result.busy;
         if (mailbox.ticket == ulong.max)
@@ -73,6 +72,8 @@ struct WorkPool
         if (!cpu || cpu >= mailboxes.length || !ticket)
             return Result.invalid;
         auto mailbox = &mailboxes[cpu];
+        mailbox.coordinator.lock();
+        scope (exit) mailbox.coordinator.unlock();
         uint state = atomicLoad!(MemoryOrder.acq)(mailbox.state);
         if (ticket != mailbox.ticket || state == WorkState.idle || state == WorkState.stopped
                 || state == WorkState.offline)
@@ -83,6 +84,21 @@ struct WorkPool
         output = mailbox.output;
         atomicStore!(MemoryOrder.rel)(mailbox.state, cast(uint) WorkState.idle);
         return Result.ok;
+    }
+
+    Result cancel(uint cpu, ulong ticket) @nogc nothrow
+    {
+        if (!cpu || cpu >= mailboxes.length || !ticket)
+            return Result.invalid;
+        auto mailbox = &mailboxes[cpu];
+        mailbox.coordinator.lock();
+        scope (exit) mailbox.coordinator.unlock();
+        auto state = atomicLoad!(MemoryOrder.acq)(mailbox.state);
+        if (ticket != mailbox.ticket || state == WorkState.idle || state == WorkState.stopped
+                || state == WorkState.stopping || state == WorkState.offline)
+            return Result.stale;
+        return cas(&mailbox.state, cast(uint) WorkState.queued, cast(uint) WorkState.idle)
+            ? Result.ok : Result.busy;
     }
 
     Result requestStop(uint cpu) @nogc nothrow

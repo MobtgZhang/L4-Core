@@ -31,11 +31,12 @@ void smpWorkTest() @nogc nothrow
             Result result;
             ulong output, expected;
             ulong start = readCounter();
-            while (workers.collect(cpu, tickets[cpu], result, output) == Result.wouldBlock)
+            Result collection;
+            while ((collection = workers.collect(cpu, tickets[cpu], result, output)) == Result.wouldBlock)
                 if (readCounter() - start > counterFrequency() * 3)
                     panic("SMP work completion timeout");
             checksum(cpu, round, expected);
-            if (result != Result.ok || output != expected)
+            if (collection != Result.ok || result != Result.ok || output != expected)
                 panic("SMP work result");
         }
     }
