@@ -10,15 +10,37 @@ import servers.storage.partition;
 
 alias Report = void function(const(char)[]) @nogc nothrow;
 
-align(4096) private __gshared ubyte[4096] disk;
+align(4096) private __gshared ubyte[128 * 512] disk;
 
 private Result diskRead(ulong context, ulong sector, ubyte[] output) @nogc nothrow
 {
-    if (context != cast(ulong) disk.ptr || sector >= 8 || output.length != 512)
+    if (context != cast(ulong) disk.ptr || sector >= disk.length / 512 || output.length != 512)
         return Result.invalid;
     foreach (i; 0 .. 512)
         output[i] = disk[cast(size_t)(sector * 512) + i];
     return Result.ok;
+}
+
+private void writeGptHeader(ulong location, ulong alternate, ulong entries, uint checksum) @nogc nothrow
+{
+    auto header = disk[location * 512 .. (location + 1) * 512];
+    header[0 .. 8] = cast(const(ubyte)[]) "EFI PART";
+    header[10] = 1;
+    header[12] = 92;
+    foreach (index; 0 .. 4)
+        header[16 + index] = cast(ubyte)(checksum >> (index * 8));
+    header[24] = cast(ubyte) location;
+    header[32] = cast(ubyte) alternate;
+    header[40] = 34;
+    header[48] = 94;
+    header[56] = 5;
+    header[72] = cast(ubyte) entries;
+    header[80] = 128;
+    header[84] = 128;
+    header[88] = 0x6f;
+    header[89] = 0xa8;
+    header[90] = 0xd9;
+    header[91] = 0x0d;
 }
 
 uint runtimeContracts(Report report) @nogc nothrow
@@ -122,7 +144,7 @@ uint runtimeContracts(Report report) @nogc nothrow
     disk[458] = 3;    // sector count
     disk[510] = 0x55;
     disk[511] = 0xaa;
-    BlockDevice device = BlockDevice(cast(ulong) disk.ptr, 8, &diskRead, null);
+    BlockDevice device = BlockDevice(cast(ulong) disk.ptr, disk.length / 512, &diskRead, null);
     PartitionTable table;
     check(table.discover(device) == Result.ok && table.scheme == PartitionScheme.mbr
             && table.count == 1 && table.partitions[0].first == 2
@@ -130,20 +152,37 @@ uint runtimeContracts(Report report) @nogc nothrow
             "FAIL MBR partition discovery");
 
     disk[] = 0;
-    foreach (i, character; cast(const(ubyte)[]) "EFI PART")
-        disk[512 + i] = character;
-    disk[524] = 92;   // header size
-    disk[584] = 2;    // entries LBA
-    disk[592] = 2;    // entries count
-    disk[596] = 128;  // entry size
-    disk[1024] = 0x01; // non-empty partition type GUID
-    disk[1056] = 3;   // first LBA
-    disk[1064] = 4;   // last LBA
+    disk[450] = 0xee;
+    disk[454] = 1;
+    disk[458] = 127;
+    disk[510] = 0x55;
+    disk[511] = 0xaa;
+    enum entry = 2 * 512 + 33 * 128;
+    disk[entry] = 1;
+    disk[entry + 16] = 3;
+    disk[entry + 32] = 34;
+    disk[entry + 40] = 36;
+    foreach (offset; 0 .. 32 * 512)
+        disk[95 * 512 + offset] = disk[2 * 512 + offset];
+    writeGptHeader(1, 127, 2, 0x917f6fba);
+    writeGptHeader(127, 1, 95, 0x4dce57be);
     check(table.discover(device) == Result.ok && table.scheme == PartitionScheme.gpt
-            && table.count == 1 && table.partitions[0].first == 3
-            && table.partitions[0].sectors == 2,
+            && table.count == 1 && table.partitions[0].first == 34
+            && table.partitions[0].sectors == 3 && table.partitions[0].index == 33,
             "FAIL GPT partition discovery");
-    report("PASS MBR/GPT partition geometry contracts");
+    disk[95 * 512] ^= 1;
+    check(table.discover(device) == Result.invalid && table.count == 0
+            && table.scheme == PartitionScheme.none, "FAIL GPT corrupt backup array accepted");
+    disk[95 * 512] ^= 1;
+    disk[512 + 16] ^= 1;
+    check(table.discover(device) == Result.invalid, "FAIL GPT corrupt primary header accepted");
+    disk[512 + 16] ^= 1;
+    disk[entry + 72] ^= 1;
+    check(table.discover(device) == Result.invalid, "FAIL GPT corrupt primary array accepted");
+    disk[entry + 72] ^= 1;
+    disk[450] = 0;
+    check(table.discover(device) == Result.invalid, "FAIL GPT missing protective MBR accepted");
+    report("PASS MBR/GPT partition geometry and checksum contracts");
 
     return failures;
 }

@@ -20,6 +20,17 @@ ulong le64(const(ubyte)[] bytes, size_t at) @nogc nothrow
     return le32(bytes, at) | cast(ulong) le32(bytes, at + 4) << 32;
 }
 
+uint crc32(uint crc, scope const(ubyte)[] bytes) @nogc nothrow
+{
+    foreach (value; bytes)
+    {
+        crc ^= value;
+        foreach (bit; 0 .. 8)
+            crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1)));
+    }
+    return crc;
+}
+
 /// A bounded byte view of a volume. All offsets remain relative to this view.
 /// The owner keeps the device alive and serializes calls into filesystem readers.
 struct Volume

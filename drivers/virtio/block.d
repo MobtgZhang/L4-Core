@@ -26,6 +26,7 @@ private struct RequestHeader
  */
 struct VirtioBlock
 {
+    private enum RequestType : uint { read = 0, write = 1, flush = 4 }
     private enum Register : uint
     {
         deviceFeatureSelect = 0,
@@ -48,6 +49,7 @@ struct VirtioBlock
     private enum ubyte driverReady = 4;
     private enum ubyte featuresAccepted = 8;
     private enum uint readOnlyFeature = 1U << 5;
+    private enum uint flushFeature = 1U << 9;
     private enum uint queueLength = 8;
 
     const(char)[] initializationPhase;
@@ -55,6 +57,7 @@ struct VirtioBlock
     ushort* notify;
     ulong configuration;
     ulong capacity;
+    uint pciFunction;
     Descriptor* descriptors;
     ushort* available;
     ushort* used;
@@ -62,7 +65,8 @@ struct VirtioBlock
     ubyte* data;
     ubyte* status;
     ushort submitted, consumed;
-    bool readOnly, failed;
+    bool readOnly, flushSupported, failed;
+    private bool deviceStarted;
     uint lastDeviceLength;
     ubyte lastDeviceStatus;
     ushort lastUsedIndex;
@@ -78,21 +82,17 @@ struct VirtioBlock
         volatileStore(cast(T*)(common + offset), value);
     }
 
-    Result initialize(ref PhysicalAllocator allocator, uint ordinal = 1) @nogc nothrow
+    Result initialize(ref PhysicalAllocator allocator, PciDevice device) @nogc nothrow
     {
         // Reinitialization would discard buffers still reachable by DMA.
         if (common !is null)
             return Result.busy;
         this = VirtioBlock.init;
-        initializationPhase = "PCI discovery";
-        PciDevice device;
-        auto result = findVirtioBlock(ordinal, device);
-        if (result != Result.ok)
-            return result;
+        initializationPhase = "PCI capabilities";
+        pciFunction = device.functionId;
         if (!(device.read(4) & (1U << 20)))
             return Result.unsupported; // PCI Status.CapabilitiesList.
 
-        initializationPhase = "PCI capabilities";
         uint capability = device.read(0x34) & 0xfc;
         ulong notificationBase;
         uint multiplier, commonBytes, notifyBytes, configBytes;
@@ -148,6 +148,7 @@ struct VirtioBlock
                 || (cast(ulong) common & 7) || (notificationBase & 1) || (configuration & 3))
             return Result.unsupported;
         initializationPhase = "device reset";
+        deviceStarted = true;
         device.enableDma();
         store!ubyte(Register.deviceStatus, 0);
         uint resetPoll;
@@ -160,9 +161,11 @@ struct VirtioBlock
         if (!(load!uint(Register.deviceFeature) & 1))
             return Result.unsupported; // VIRTIO_F_VERSION_1 is mandatory.
         store!uint(Register.deviceFeatureSelect, 0);
-        readOnly = (load!uint(Register.deviceFeature) & readOnlyFeature) != 0;
+        uint features = load!uint(Register.deviceFeature) & (readOnlyFeature | flushFeature);
+        readOnly = (features & readOnlyFeature) != 0;
+        flushSupported = (features & flushFeature) != 0;
         store!uint(Register.driverFeatureSelect, 0);
-        store!uint(Register.driverFeature, readOnly ? readOnlyFeature : 0);
+        store!uint(Register.driverFeature, features);
         store!uint(Register.driverFeatureSelect, 1);
         store!uint(Register.driverFeature, 1);
         store!ubyte(Register.deviceStatus, acknowledged | driverPresent | featuresAccepted); // FEATURES_OK.
@@ -179,6 +182,26 @@ struct VirtioBlock
             return Result.invalid;
         notify = cast(ushort*)(notificationBase + notifyOffset);
 
+        initializationPhase = "capacity snapshot";
+        bool stable;
+        foreach (attempt; 0 .. 1000)
+        {
+            ubyte generation = load!ubyte(Register.configurationGeneration);
+            uint low = volatileLoad(cast(uint*) configuration);
+            uint high = volatileLoad(cast(uint*)(configuration + 4));
+            if (generation == load!ubyte(Register.configurationGeneration))
+            {
+                capacity = low | cast(ulong) high << 32;
+                stable = true;
+                break;
+            }
+        }
+        if (!stable)
+            return Result.io;
+        if (!capacity || capacity > ulong.max / 512)
+            return Result.invalid;
+
+        initializationPhase = "queue backing";
         ulong queueMemory, requestMemory;
         if (allocator.allocate(2, queueMemory) != Result.ok)
             return Result.exhausted;
@@ -200,49 +223,67 @@ struct VirtioBlock
         store!ulong(Register.queueDriver, cast(ulong) available);
         store!ulong(Register.queueDevice, cast(ulong) used);
         store!ushort(Register.queueEnable, 1);
-        initializationPhase = "capacity snapshot";
-        // A capacity update may race with two 32-bit MMIO reads. VirtIO's
-        // generation byte makes this snapshot portable across all four CPUs.
-        bool stable;
-        foreach (attempt; 0 .. 1000)
-        {
-            ubyte generation = load!ubyte(Register.configurationGeneration);
-            uint low = volatileLoad(cast(uint*) configuration);
-            uint high = volatileLoad(cast(uint*)(configuration + 4));
-            if (generation == load!ubyte(Register.configurationGeneration))
-            {
-                capacity = low | cast(ulong) high << 32;
-                stable = true;
-                break;
-            }
-        }
-        if (!stable)
-            return Result.io;
-        if (capacity == 0)
-            return Result.invalid;
-        if (retainDeviceWindow(cast(ulong) common, commonBytes) != Result.ok
-                || retainDeviceWindow(cast(ulong) notify, 2) != Result.ok
-                || retainDeviceWindow(configuration, configBytes) != Result.ok)
-            return Result.exhausted;
-        store!ubyte(Register.deviceStatus, acknowledged | driverPresent | featuresAccepted | driverReady); // DRIVER_OK: queue buffers are now owned jointly.
+        store!ubyte(Register.deviceStatus, acknowledged | driverPresent | featuresAccepted | driverReady);
         return Result.ok;
     }
 
-    private Result transfer(ulong sector, bool write_) @nogc nothrow
+    Result retainRegisters() @nogc nothrow
+    {
+        if (retainDeviceWindow(cast(ulong) common, 56) != Result.ok
+                || retainDeviceWindow(cast(ulong) notify, 2) != Result.ok
+                || retainDeviceWindow(configuration, 8) != Result.ok)
+            return Result.exhausted;
+        return Result.ok;
+    }
+
+    Result reset(ref PhysicalAllocator allocator) @nogc nothrow
+    {
+        if (deviceStarted)
+        {
+            store!ubyte(Register.deviceStatus, 0);
+            uint resetPoll;
+            while (load!ubyte(Register.deviceStatus) != 0)
+                if (++resetPoll == 100_000)
+                    return Result.io;
+            deviceStarted = false;
+        }
+        if (request !is null)
+        {
+            auto result = allocator.release(cast(ulong) request, 1);
+            if (result != Result.ok)
+                return result;
+            request = null;
+        }
+        if (descriptors !is null)
+        {
+            auto result = allocator.release(cast(ulong) descriptors, 2);
+            if (result != Result.ok)
+                return result;
+        }
+        this = VirtioBlock.init;
+        return Result.ok;
+    }
+
+    private Result transfer(ulong sector, RequestType type) @nogc nothrow
     {
         if (failed)
             return Result.io;
-        if (sector >= capacity)
+        if (type != RequestType.flush && sector >= capacity)
             return Result.invalid;
-        if (write_ && readOnly)
+        if (type == RequestType.write && readOnly)
             return Result.denied;
-        volatileStore(&request.type, write_ ? 1U : 0U);
+        volatileStore(&request.type, cast(uint) type);
         volatileStore(&request.reserved, 0U);
         volatileStore(&request.sector, sector);
         volatileStore(status, cast(ubyte) 0xff);
         descriptors[0] = Descriptor(cast(ulong) request, 16, 1, 1);
-        descriptors[1] = Descriptor(cast(ulong) data, 512, cast(ushort)(write_ ? 1 : 3), 2);
-        descriptors[2] = Descriptor(cast(ulong) status, 1, 2, 0);
+        if (type == RequestType.flush)
+            descriptors[1] = Descriptor(cast(ulong) status, 1, 2, 0);
+        else
+        {
+            descriptors[1] = Descriptor(cast(ulong) data, 512, cast(ushort)(type == RequestType.read ? 3 : 1), 2);
+            descriptors[2] = Descriptor(cast(ulong) status, 1, 2, 0);
+        }
         // Descriptor metadata is CPU-owned; the device only reads it. The
         // release fence below publishes it together with the request header.
         volatileStore(available + 2 + submitted % queueLength, cast(ushort) 0);
@@ -271,7 +312,7 @@ struct VirtioBlock
             lastDeviceStatus = volatileLoad(status);
             lastDeviceId = completion.id;
             if (cast(ushort)(index - consumed) != 1 || completion.id != 0
-                    || completion.length != (write_ ? 1 : 513) || volatileLoad(status) != 0)
+                    || completion.length != (type == RequestType.read ? 513 : 1) || lastDeviceStatus != 0)
             {
                 failed = true;
                 return Result.io;
@@ -287,7 +328,7 @@ struct VirtioBlock
     {
         if (output.length != 512)
             return Result.invalid;
-        auto result = transfer(sector, false);
+        auto result = transfer(sector, RequestType.read);
         if (result == Result.ok)
             foreach (index; 0 .. 512)
                 output[index] = volatileLoad(data + index);
@@ -304,12 +345,18 @@ struct VirtioBlock
             return Result.io;
         foreach (index; 0 .. 512)
             volatileStore(data + index, input[index]);
-        return transfer(sector, true);
+        return transfer(sector, RequestType.write);
     }
 
     BlockDevice interface_() @nogc nothrow
     {
-        return BlockDevice(cast(ulong)&this, capacity, &readCallback, &writeCallback);
+        return BlockDevice(cast(ulong)&this, capacity, &readCallback, &writeCallback, &flushCallback);
+    }
+
+    private static Result flushCallback(ulong context) @nogc nothrow
+    {
+        auto driver = cast(VirtioBlock*) context;
+        return driver.flushSupported ? driver.transfer(0, RequestType.flush) : Result.unsupported;
     }
 
     private static Result readCallback(ulong context, ulong sector, ubyte[] output) @nogc nothrow

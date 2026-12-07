@@ -36,22 +36,51 @@ struct PciDevice
     }
 }
 
-/// Enumerate the QEMU root bus. Bridge traversal is a separate platform extension.
 Result findVirtioBlock(uint ordinal, out PciDevice device) @nogc nothrow
 {
     device = PciDevice.init;
-    uint found;
-    foreach (functionId; 0 .. 256U)
+    ubyte[256] buses, limits;
+    bool[256] visited;
+    visited[0] = true;
+    limits[0] = 255;
+    uint queued = 1;
+    for (uint busIndex = 0; busIndex < queued; ++busIndex)
     {
-        uint identity = pciRead(functionId, 0);
-        uint vendor = identity & 0xffff;
-        uint product = identity >> 16;
-        if (vendor == 0x1af4 && (product == 0x1042 || product == 0x1001))
+        uint bus = buses[busIndex];
+        for (uint slot = 0; slot < 32; ++slot)
         {
-            if (found++ == ordinal)
+            uint firstFunction = (bus << 8) | (slot << 3);
+            uint functionCount = 1;
+            for (uint functionIndex = 0; functionIndex < functionCount; ++functionIndex)
             {
-                device.functionId = functionId;
-                return Result.ok;
+                uint functionId = firstFunction + functionIndex;
+                uint identity = pciRead(functionId, 0);
+                if ((identity & 0xffff) == 0xffff)
+                    continue;
+                uint header = (pciRead(functionId, 0x0c) >> 16) & 0xff;
+                if (!functionIndex && (header & 0x80))
+                    functionCount = 8;
+                if (identity == 0x10421af4 || identity == 0x10011af4)
+                {
+                    if (!ordinal)
+                    {
+                        device.functionId = functionId;
+                        return Result.ok;
+                    }
+                    --ordinal;
+                }
+                if ((header & 0x7f) != 1)
+                    continue;
+                uint numbering = pciRead(functionId, 0x18);
+                uint primary = numbering & 0xff;
+                uint secondary = (numbering >> 8) & 0xff;
+                uint subordinate = (numbering >> 16) & 0xff;
+                if (primary != bus || secondary <= bus || secondary > subordinate
+                        || subordinate > limits[busIndex] || visited[secondary])
+                    continue;
+                visited[secondary] = true;
+                buses[queued] = cast(ubyte) secondary;
+                limits[queued++] = cast(ubyte) subordinate;
             }
         }
     }

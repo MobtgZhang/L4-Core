@@ -5,6 +5,7 @@ import servers.storage.service;
 import drivers.uart.console;
 import kernel.main : panic;
 import kernel.memory.physical;
+import servers.storage.partition : PartitionScheme, testScratchGuid, testScratchMarker;
 import servers.vfs.disk;
 import servers.vfs.service : Vfs;
 
@@ -15,7 +16,7 @@ void storageTest(ref StorageService service, ref Vfs root) @nogc nothrow
     auto disk = service.interface_();
     Result result;
     DiskFilesystem filesystem;
-    if (filesystem.mount(disk) != Result.ok)
+    if (filesystem.mount(disk, service.rootPartition.first, service.rootPartition.sectors) != Result.ok)
         panic("EXT4 root volume");
     if (filesystem.kind != FilesystemKind.ext4)
         panic("default EXT4 root mount");
@@ -25,6 +26,12 @@ void storageTest(ref StorageService service, ref Vfs root) @nogc nothrow
             || contents[0 .. count] != cast(const(ubyte)[]) "D-L4 persistent EXT4 root filesystem\n")
         panic("EXT4 root file content");
     line("PASS default EXT4 root mounted from hardware block device");
+    if (service.partitions.scheme == PartitionScheme.gpt)
+        line("PASS EXT4 root selected from validated primary and backup GPT");
+    if (storage.pciFunction >> 8)
+        line("PASS VirtIO root disk discovered behind a PCI bridge");
+    if (service.discardedCandidates)
+        line("PASS VirtIO root selected after discarding a non-root disk");
     // Full fonts stay on disk. Read beyond the old 2 KiB RAM-node limit to
     // ensure VFS streams file data rather than silently truncating it at mount.
     foreach (path; ["/usr/share/fonts/SarasaMonoSC-Regular.ttf",
@@ -39,11 +46,16 @@ void storageTest(ref StorageService service, ref Vfs root) @nogc nothrow
     }
     line("PASS four system font families streamed from EXT4 root");
 
-    // qemu.py appends scratch space AFTER the BPB's volume extent. Never write
-    // into a filesystem or the boot ESP as part of a destructive IO test.
-    ulong scratch = disk.sectors - 1;
-    if (scratch < filesystem.endSector())
-        panic("data disk missing dedicated scratch sector");
+    ulong scratch;
+    foreach (ref partition; service.partitions.partitions[0 .. service.partitions.count])
+        if (partition.typeGuid == testScratchGuid)
+        {
+            if (scratch)
+                panic("ambiguous storage test scratch partition");
+            scratch = partition.first;
+        }
+    if (!scratch)
+        return;
     ubyte[512] original, pattern, readback;
     foreach (index; 0 .. pattern.length)
         pattern[index] = cast(ubyte)(index ^ 0xa5);
@@ -65,7 +77,10 @@ void storageTest(ref StorageService service, ref Vfs root) @nogc nothrow
         write("\n");
         panic("scratch original read");
     }
+    if (original[0 .. testScratchMarker.length] != cast(const(ubyte)[]) testScratchMarker)
+        return;
     auto writeResult = disk.write(scratch, pattern[]);
+    auto flushResult = writeResult == Result.ok ? disk.flush() : writeResult;
     if (writeResult != Result.ok)
     {
         write("VirtIO write result=");
@@ -96,6 +111,7 @@ void storageTest(ref StorageService service, ref Vfs root) @nogc nothrow
         write("\n");
     }
     auto restoreResult = disk.write(scratch, original[]);
+    auto restoreFlush = restoreResult == Result.ok ? disk.flush() : restoreResult;
     if (restoreResult != Result.ok)
     {
         write("VirtIO restore result=");
@@ -118,5 +134,9 @@ void storageTest(ref StorageService service, ref Vfs root) @nogc nothrow
             || restoreResult != Result.ok || disk.read(scratch, readback[]) != Result.ok
             || readback[] != original[])
         panic("scratch sector write/read/restore");
+    if (flushResult != restoreFlush || (flushResult != Result.ok && flushResult != Result.unsupported))
+        panic("scratch sector flush");
+    if (flushResult == Result.ok)
+        line("PASS managed VirtIO block flush");
     line("PASS hardware block write read and restore");
 }

@@ -2,6 +2,7 @@ module servers.vfs.service;
 import abi.native;
 import drivers.block.device : BlockDevice;
 import servers.vfs.disk;
+import servers.vfs.persistent : PersistentFiles;
 import servers.storage.partition : Partition;
 
 enum NodeKind : ubyte
@@ -32,6 +33,7 @@ struct Vfs
     }
 
     private DiskFilesystem root;
+    private PersistentFiles persistent;
     private Mount[8] mounts;
     Node[64] nodes;
     bool initialized;
@@ -45,6 +47,7 @@ struct Vfs
                 && candidate.kind != FilesystemKind.ext4)
             return Result.unsupported;
         root = candidate;
+        persistent = PersistentFiles.init;
         mounts[] = Mount.init;
         nodes[] = Node.init;
         initialize();
@@ -103,6 +106,8 @@ struct Vfs
             return Result.invalid;
         if (openHandles)
             return Result.busy;
+        if (persistent.mounted() && PersistentFiles.includes(path))
+            return Result.busy;
         // Bootstrap mount points are new names beneath an existing RAM
         // directory (including /). Never duplicate or hide an owned RAM node.
         if (find(path) >= 0)
@@ -126,6 +131,21 @@ struct Vfs
                     && node.path[0 .. path.length] == path && node.path[path.length] == '/')
                 return Result.busy;
         return slot is null ? Result.exhausted : Result.ok;
+    }
+
+    Result mountPersistent(BlockDevice device, Partition partition) @nogc nothrow
+    {
+        Mount* slot;
+        auto result = mountSlot(PersistentFiles.mountPath, slot);
+        if (result != Result.ok)
+            return result;
+        result = persistent.mount(device, partition.first, partition.sectors);
+        if (result != Result.ok)
+            return result;
+        slot.path[0 .. PersistentFiles.mountPath.length] = PersistentFiles.mountPath;
+        slot.length = PersistentFiles.mountPath.length;
+        slot.memory = true;
+        return Result.ok;
     }
 
     Result mountMemory(const(char)[] path) @nogc nothrow
@@ -190,6 +210,8 @@ struct Vfs
         foreach (ref mount; mounts)
             if (mount.length == path.length && mount.path[0 .. mount.length] == path)
             {
+                if (path == PersistentFiles.mountPath)
+                    persistent = PersistentFiles.init;
                 foreach (ref node; nodes)
                     if (node.kind != NodeKind.unused && node.pathLength >= path.length
                             && node.path[0 .. path.length] == path
@@ -244,6 +266,12 @@ struct Vfs
     {
         if (!initialized || !validPath(path) || (kind != NodeKind.file && kind != NodeKind.directory))
             return Result.invalid;
+        if (persistent.mounted() && PersistentFiles.includes(path))
+        {
+            if (path == PersistentFiles.mountPath)
+                return Result.busy;
+            return kind == NodeKind.file && !readOnly ? persistent.create(path) : Result.unsupported;
+        }
         const(char)[] relative;
         if (filesystemFor(path, relative) !is null)
             return Result.unsupported;
@@ -269,11 +297,27 @@ struct Vfs
         return Result.exhausted;
     }
 
+    Result readRoot(scope const(char)[] path, ulong offset, ubyte[] output, out size_t size) @nogc nothrow
+    {
+        size = 0;
+        if (!validPath(path))
+            return Result.invalid;
+        if (persistent.mounted() && PersistentFiles.includes(path))
+            return Result.denied;
+        const(char)[] relative;
+        auto disk = filesystemFor(path, relative);
+        if (disk !is &root)
+            return Result.denied;
+        return root.read(relative, offset, output, size);
+    }
+
     Result read(scope const(char)[] path, ulong offset, ubyte[] output, out size_t size) @nogc nothrow
     {
         size = 0;
         if (!validPath(path))
             return Result.invalid;
+        if (persistent.mounted() && PersistentFiles.includes(path))
+            return persistent.read(path, offset, output, size);
         const(char)[] relative;
         auto disk = filesystemFor(path, relative);
         if (disk !is null)
@@ -298,6 +342,8 @@ struct Vfs
         size = 0;
         if (!validPath(path))
             return Result.invalid;
+        if (persistent.mounted() && PersistentFiles.includes(path))
+            return persistent.write(path, offset, input, size);
         const(char)[] relative;
         if (filesystemFor(path, relative) !is null)
             return Result.unsupported;
@@ -325,6 +371,8 @@ struct Vfs
     {
         if (!validPath(path) || path == "/")
             return Result.invalid;
+        if (persistent.mounted() && PersistentFiles.includes(path))
+            return persistent.remove(path);
         const(char)[] relative;
         if (filesystemFor(path, relative) !is null)
             return Result.unsupported;

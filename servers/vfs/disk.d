@@ -86,7 +86,7 @@ struct DiskFilesystem
         }
     }
 
-    Result read(const(char)[] path, ulong offset, ubyte[] output, out size_t count) @nogc nothrow
+    Result read(scope const(char)[] path, ulong offset, ubyte[] output, out size_t count) @nogc nothrow
     {
         count = 0;
         if (!validDiskPath(path))

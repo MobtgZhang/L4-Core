@@ -17,6 +17,7 @@ struct Resource
 
 alias IoRead = Result function(ulong context, ulong offset, ubyte[] output, out size_t count) @nogc nothrow;
 alias IoWrite = Result function(ulong context, ulong offset, const(ubyte)[] input, out size_t count) @nogc nothrow;
+alias IoFlush = Result function(ulong context) @nogc nothrow;
 enum DriverState : ubyte
 {
     absent,
@@ -35,13 +36,15 @@ struct Device
     uint resourceCount;
     IoRead read;
     IoWrite write;
+    IoFlush flush;
     ulong context;
 }
 
 struct DeviceManager
 {
     Device[32] devices;
-    Result register_(uint id, scope const(Resource)[] resources, IoRead read, IoWrite write, ulong context) @nogc nothrow
+    Result register_(uint id, scope const(Resource)[] resources, IoRead read, IoWrite write, ulong context,
+            IoFlush flush = null) @nogc nothrow
     {
         if (!id || resources.length > 8)
             return Result.invalid;
@@ -74,6 +77,7 @@ struct DeviceManager
                 d.resourceCount = cast(uint) resources.length;
                 d.read = read;
                 d.write = write;
+                d.flush = flush;
                 d.context = context;
                 return Result.ok;
             }
@@ -177,6 +181,20 @@ struct DeviceManager
                     return Result.io;
                 }
                 return result;
+            }
+        return Result.notFound;
+    }
+
+    Result flush(uint id, ulong owner) @nogc nothrow
+    {
+        if (!id || !owner)
+            return Result.invalid;
+        foreach (ref device; devices)
+            if (device.id == id)
+            {
+                if (device.owner != owner || device.state != DriverState.running)
+                    return Result.denied;
+                return device.flush is null ? Result.unsupported : device.flush(device.context);
             }
         return Result.notFound;
     }
