@@ -127,6 +127,76 @@ def corruption_tests(images):
            6, '/README.TXT')
 
 
+def overwrite_tests(image, kind):
+    with image.open('rb') as stream:
+        boot = stream.read(512)
+        reserved, = struct.unpack_from('<H', boot, 14)
+        copies = boot[16]
+        fat_sectors, = struct.unpack_from('<I' if kind == 2 else '<H', boot, 36 if kind == 2 else 22)
+        directory = (reserved + copies * fat_sectors) * 512
+        if kind == 2:
+            root, = struct.unpack_from('<I', boot, 44)
+            directory += (root - 2) * boot[13] * 512
+        stream.seek(directory)
+        entries = stream.read(512)
+        readme = entries.index(b'README  TXT')
+        large = entries.index(b'LARGE   BIN')
+        empty = entries.index(b'EMPTY      ')
+        cluster_bytes = 4 if kind == 2 else 2
+        number_format = '<I' if kind == 2 else '<H'
+        cluster, = struct.unpack_from('<H', entries, large + 26)
+        if kind == 2:
+            cluster |= struct.unpack_from('<H', entries, large + 20)[0] << 16
+        stream.seek(reserved * 512 + cluster * cluster_bytes)
+        successor, = struct.unpack(number_format, stream.read(cluster_bytes))
+        dirty_mask = 0x08000000 if kind == 2 else 0x8000
+        stream.seek(reserved * 512 + cluster_bytes)
+        clean_entry, = struct.unpack(number_format, stream.read(cluster_bytes))
+
+    modified = OUT/'overwrite.img'
+    malformed = [
+        ('dirty', [(reserved * 512 + cluster_bytes, struct.pack(number_format, clean_entry & ~dirty_mask))]),
+        ('readonly', [(directory + readme + 11, bytes([entries[readme + 11] | 1]))]),
+        ('duplicate', [(directory + empty + 26, struct.pack('<H', cluster & 0xffff))]),
+        ('mirror', [((reserved + fat_sectors) * 512 + cluster * cluster_bytes, bytes(cluster_bytes))]),
+        ('crosslink', [((reserved + copy * fat_sectors) * 512 + (cluster + 2000) * cluster_bytes,
+                        struct.pack(number_format, successor)) for copy in range(copies)]),
+    ]
+    if kind == 2:
+        malformed.append(('active', [(40, b'\x80\x00')]))
+    for scenario, patches in malformed:
+        print(f'Testing {image.stem} overwrite rejection {scenario}', flush=True)
+        shutil.copyfile(image, modified)
+        with modified.open('r+b') as stream:
+            for offset, value in patches:
+                stream.seek(offset)
+                stream.write(value)
+        run(OUT/'readers', modified, kind, scenario, 0)
+
+    print(f'Testing {image.stem} in-place overwrite and remount', flush=True)
+    shutil.copyfile(image, modified)
+    run(OUT/'readers', modified, kind, 'overwrite', 0)
+    run('fsck.fat', '-n', modified)
+    content = run('mtype', '-i', modified, '::/LARGE.BIN', stdout=subprocess.PIPE).stdout
+    original = (OUT/'source'/'LARGE.BIN').read_bytes()
+    patch = bytes((index * 7 + 11) % 256 for index in range(4096))
+    assert content == original[:509] + patch + original[509 + len(patch):]
+    if kind == 2:
+        content = run('mtype', '-i', modified, '::/ETC/MOTD', stdout=subprocess.PIPE).stdout
+        assert content == b'nested EXT directory\n'
+
+    first, last = bytes([0x19]) * 512, bytes([0x92]) * 512
+    with modified.open('wb') as stream, image.open('rb') as source:
+        stream.write(first)
+        shutil.copyfileobj(source, stream)
+        stream.write(last)
+    run(OUT/'readers', modified, kind, 'partition', 1)
+    with modified.open('rb') as stream:
+        assert stream.read(512) == first
+        stream.seek(-512, os.SEEK_END)
+        assert stream.read() == last
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     readers = [ROOT/'abi/native.d', ROOT/'drivers/block/device.d',
@@ -138,6 +208,8 @@ def main():
     for kind, image in fixtures():
         print(f'Testing {image.stem}', flush=True)
         run(OUT/'readers', image, kind)
+        if kind <= 2:
+            overwrite_tests(image, kind)
         images[image.stem] = image
     corruption_tests(images)
 

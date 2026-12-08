@@ -113,6 +113,31 @@ struct FileSessions
         return result;
     }
 
+    Result fileSize(ref Vfs fs, ulong owner, ulong handle, out ulong bytes) @nogc nothrow
+    {
+        File* file;
+        auto result = lookup(owner, handle, file);
+        return result == Result.ok ? fs.fileSize(file.path[0 .. file.length], bytes) : result;
+    }
+
+    Result seekEnd(ref Vfs fs, ulong owner, ulong handle, long displacement) @nogc nothrow
+    {
+        File* file;
+        auto result = lookup(owner, handle, file);
+        if (result != Result.ok)
+            return result;
+        ulong bytes;
+        result = fs.fileSize(file.path[0 .. file.length], bytes);
+        if (result != Result.ok)
+            return result;
+        if (displacement < 0 && bytes < 0UL - cast(ulong) displacement)
+            return Result.invalid;
+        if (displacement >= 0 && bytes > ulong.max - cast(ulong) displacement)
+            return Result.overflow;
+        file.offset = bytes + cast(ulong) displacement;
+        return Result.ok;
+    }
+
     Result close(ref Vfs fs, ulong owner, ulong handle) @nogc nothrow
     {
         File* file;

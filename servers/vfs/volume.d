@@ -75,6 +75,38 @@ struct Volume
         }
         return Result.ok;
     }
+
+    Result overwrite(ulong offset, scope const(ubyte)[] input, out size_t done) @nogc nothrow
+    {
+        done = 0;
+        ulong bytes = sectors * 512;
+        if (offset > bytes || input.length > bytes - offset)
+            return Result.invalid;
+        ubyte[512] buffer;
+        while (done < input.length)
+        {
+            auto sector = start + offset / 512;
+            size_t within = cast(size_t)(offset % 512);
+            size_t count = 512 - within;
+            if (count > input.length - done)
+                count = input.length - done;
+            auto source = input[done .. done + count];
+            if (count != 512)
+            {
+                auto result = disk.read(sector, buffer[]);
+                if (result != Result.ok)
+                    return result;
+                buffer[within .. within + count] = source;
+                source = buffer[];
+            }
+            auto result = disk.write(sector, source);
+            if (result != Result.ok)
+                return result;
+            done += count;
+            offset += count;
+        }
+        return Result.ok;
+    }
 }
 
 /// Canonical absolute paths; no implicit case conversion or traversal aliases.

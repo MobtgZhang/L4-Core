@@ -2,9 +2,10 @@ module servers.vfs.fat32;
 
 import abi.native : Result;
 import drivers.block.device : BlockDevice;
+import servers.vfs.fat_write;
 import servers.vfs.volume;
 
-/** Read-only FAT32 with nested 8.3 paths. VFAT long names are not aliases in
+/** FAT32 with nested 8.3 paths. VFAT long names are not aliases in
  * this interface: callers may use the short name stored beside the LFN record.
  * Chain traversal is bounded by the volume's cluster count, including directories.
  */
@@ -14,8 +15,9 @@ struct Fat32
     private uint total, fatStart, dataStart, clusters, root;
     private uint clusterBytes, sectorsPerCluster;
     private bool mounted;
+    private FatOverwrite writer;
 
-    Result mount(BlockDevice device, ulong start = 0, ulong sectors = 0) @nogc nothrow
+    Result mount(BlockDevice device, ulong start = 0, ulong sectors = 0, bool overwrite = false) @nogc nothrow
     {
         this = Fat32.init;
         auto result = volume.attach(device, start, sectors);
@@ -51,6 +53,16 @@ struct Fat32
         root = le32(boot[], 44);
         if (!validCluster(root))
             return Result.invalid;
+        if (overwrite)
+        {
+            if (flags & 0x80)
+                return Result.unsupported;
+            writer = FatOverwrite(Volume(device, start, total), fatStart, cast(uint) fatSectors,
+                    fats, dataStart, clusters, sectorsPerCluster, root, 0, 0);
+            result = writer.writable();
+            if (result != Result.ok)
+                return result;
+        }
         mounted = true;
         return Result.ok;
     }
@@ -115,11 +127,8 @@ struct Fat32
         return base && (!dot || extension) ? Result.ok : Result.invalid;
     }
 
-    private Result child(uint directory, const(char)[] name, out uint first,
-            out uint bytes, out bool isDirectory) @nogc nothrow
+    private Result child(uint directory, const(char)[] name, out FatFile file) @nogc nothrow
     {
-        first = bytes = 0;
-        isDirectory = false;
         ubyte[11] key;
         auto result = shortName(name, key);
         if (result != Result.ok)
@@ -142,9 +151,9 @@ struct Fat32
                         continue;
                     if (buffer[at .. at + 11] != key[])
                         continue;
-                    first = le16(buffer[], at + 26) | cast(uint) le16(buffer[], at + 20) << 16;
-                    bytes = le32(buffer[], at + 28);
-                    isDirectory = (buffer[at + 11] & 16) != 0;
+                    uint first = le16(buffer[], at + 26) | cast(uint) le16(buffer[], at + 20) << 16;
+                    file = FatFile(first, le32(buffer[], at + 28), buffer[at + 11],
+                            clusterOffset(directory) + sector * 512 + at);
                     return Result.ok;
                 }
             }
@@ -179,29 +188,39 @@ struct Fat32
         return Result.invalid;
     }
 
-    Result read(const(char)[] path, ulong offset, ubyte[] output, out size_t count) @nogc nothrow
+    private Result lookup(scope const(char)[] path, out FatFile file) @nogc nothrow
     {
-        count = 0;
         if (!mounted || !validDiskPath(path))
             return Result.invalid;
-        uint first = root, bytes;
-        bool directory = true;
+        file = FatFile(root, 0, 16, 0);
         size_t start = 1;
         foreach (at; 1 .. path.length + 1)
             if (at == path.length || path[at] == '/')
             {
-                if (!directory)
+                if (!(file.attributes & 16))
                     return Result.notFound;
-                auto result = child(first, path[start .. at], first, bytes, directory);
+                auto result = child(file.first, path[start .. at], file);
                 if (result != Result.ok)
                     return result;
                 start = at + 1;
             }
-        if (directory)
+        if (file.attributes & 16)
             return Result.invalid;
-        auto result = validateChain(first, bytes);
-        if (result != Result.ok || offset >= bytes)
+        return validateChain(file.first, file.length);
+    }
+
+    Result read(const(char)[] path, ulong offset, ubyte[] output, out size_t count, ulong* fileBytes = null) @nogc nothrow
+    {
+        count = 0;
+        FatFile file;
+        auto result = lookup(path, file);
+        if (result != Result.ok)
             return result;
+        uint first = file.first, bytes = file.length;
+        if (fileBytes !is null)
+            *fileBytes = bytes;
+        if (offset >= bytes || output.length == 0)
+            return Result.ok;
         foreach (_; 0 .. offset / clusterBytes)
         {
             uint following;
@@ -232,5 +251,16 @@ struct Fat32
             }
         }
         return Result.ok;
+    }
+
+    Result write(scope const(char)[] path, ulong offset, scope const(ubyte)[] input,
+            out size_t count) @nogc nothrow
+    {
+        count = 0;
+        if (!mounted || !writer.copies)
+            return Result.unsupported;
+        FatFile file;
+        auto result = lookup(path, file);
+        return result == Result.ok ? writer.write(file, offset, input, count) : result;
     }
 }

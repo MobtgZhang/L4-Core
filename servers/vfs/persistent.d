@@ -250,7 +250,8 @@ struct PersistentFiles
         return commit(index, deleted, null);
     }
 
-    Result read(scope const(char)[] path, ulong offset, scope ubyte[] output, out size_t size) @nogc nothrow
+    Result read(scope const(char)[] path, ulong offset, scope ubyte[] output, out size_t size,
+            ulong* logicalBytes = null) @nogc nothrow
     {
         if (faulted)
             return Result.io;
@@ -260,6 +261,8 @@ struct PersistentFiles
         if (index == records.length)
             return Result.notFound;
         auto record = &records[index];
+        if (logicalBytes !is null)
+            *logicalBytes = record.length;
         if (offset >= record.length || !output.length)
             return Result.ok;
         ubyte[fileBytes] bytes;

@@ -5,9 +5,112 @@ import servers.storage.service;
 import drivers.uart.console;
 import kernel.main : panic;
 import kernel.memory.physical;
-import servers.storage.partition : PartitionScheme, testScratchGuid, testScratchMarker;
+import drivers.block.device : BlockDevice;
+import servers.storage.partition : Partition, PartitionScheme, persistentDataGuid, testScratchGuid, testScratchMarker,
+    testFatGuid;
 import servers.vfs.disk;
-import servers.vfs.service : Vfs;
+import servers.vfs.persistent : PersistentFiles;
+import servers.vfs.service : NodeKind, Vfs;
+
+private void testPersistent(BlockDevice disk, Partition data, ref Vfs root) @nogc nothrow
+{
+    enum path = "/data/.l4-core-storage-test";
+    auto message = cast(const(ubyte)[]) "Persistent VirtIO data\n";
+    if (root.create(path, NodeKind.file) != Result.ok)
+        panic("persistent volume test file creation");
+    size_t count;
+    auto writeResult = root.write(path, 0, message, count);
+    bool matches;
+    if (writeResult == Result.ok && count == message.length)
+    {
+        PersistentFiles remounted;
+        ubyte[32] readback;
+        ulong bytes;
+        matches = remounted.mount(disk, data.first, data.sectors) == Result.ok
+            && remounted.read(path, 0, readback[], count, &bytes) == Result.ok
+            && bytes == message.length && readback[0 .. count] == message;
+    }
+    auto removeResult = root.remove(path);
+    if (!matches || removeResult != Result.ok)
+        panic("persistent volume write/remount/remove");
+    line("PASS persistent data file remounted through managed VirtIO");
+}
+
+private enum fatMount = "/.l4-core-fat-test";
+private enum fatPath = fatMount ~ "/FIXTURE.BIN";
+private enum fatFixtureSize = 3072;
+private enum fatWriteOffset = 1003;
+private enum fatWriteSize = 96;
+
+private ubyte fixtureByte(size_t index) @nogc nothrow
+{
+    return cast(ubyte)(index * 17 + 0x5a);
+}
+
+private bool verifyFatFixture(ref Vfs root, bool modified) @nogc nothrow
+{
+    ubyte[512] buffer;
+    foreach (offset; 0 .. fatFixtureSize / buffer.length)
+    {
+        size_t count;
+        ulong bytes;
+        size_t base = offset * buffer.length;
+        if (root.read(fatPath, base, buffer[], count, &bytes) != Result.ok
+                || count != buffer.length || bytes != fatFixtureSize)
+            return false;
+        foreach (index, value; buffer[])
+        {
+            size_t position = base + index;
+            ubyte expected = fixtureByte(position);
+            if (modified && position >= fatWriteOffset && position < fatWriteOffset + fatWriteSize)
+                expected ^= 0xa5;
+            if (value != expected)
+                return false;
+        }
+    }
+    return true;
+}
+
+private void testFat(BlockDevice disk, Partition partition, ref Vfs root) @nogc nothrow
+{
+    if (root.mountPartition(fatMount, disk, partition) != Result.ok)
+        panic("FAT fixture read-only mount");
+    bool fixtureMatches = verifyFatFixture(root, false);
+    if (fixtureMatches)
+    {
+        size_t count;
+        if (root.write(fatPath, 0, [0x00], count) != Result.unsupported || count)
+            panic("FAT fixture default write protection");
+    }
+    if (root.unmount(fatMount) != Result.ok)
+        panic("FAT fixture read-only unmount");
+    if (!fixtureMatches)
+        return;
+
+    ubyte[fatWriteSize] original, patch;
+    foreach (index; 0 .. patch.length)
+    {
+        original[index] = fixtureByte(fatWriteOffset + index);
+        patch[index] = original[index] ^ 0xa5;
+    }
+    size_t count;
+    if (root.mountPartition(fatMount, disk, partition, DiskAccess.overwrite) != Result.ok)
+        panic("FAT fixture writable mount");
+    auto written = root.write(fatPath, fatWriteOffset, patch[], count);
+    bool complete = written == Result.ok && count == patch.length;
+    if (root.unmount(fatMount) != Result.ok
+            || root.mountPartition(fatMount, disk, partition, DiskAccess.overwrite) != Result.ok)
+        panic("FAT fixture writable remount");
+    bool persisted = complete && verifyFatFixture(root, true);
+    auto restored = root.write(fatPath, fatWriteOffset, original[], count);
+    if (root.unmount(fatMount) != Result.ok || root.mountPartition(fatMount, disk, partition) != Result.ok)
+        panic("FAT fixture restore remount");
+    bool verified = verifyFatFixture(root, false);
+    if (root.unmount(fatMount) != Result.ok || !persisted || !verified
+            || restored != Result.ok || count != original.length)
+        panic("FAT fixture overwrite, remount and restore");
+    line("PASS FAT16 overwrite flushed remounted and restored through managed VirtIO");
+}
 
 // The production service owns hardware and mounts; this module only verifies it.
 void storageTest(ref StorageService service, ref Vfs root) @nogc nothrow
@@ -47,13 +150,24 @@ void storageTest(ref StorageService service, ref Vfs root) @nogc nothrow
     line("PASS four system font families streamed from EXT4 root");
 
     ulong scratch;
+    Partition data, fat;
     foreach (ref partition; service.partitions.partitions[0 .. service.partitions.count])
+    {
         if (partition.typeGuid == testScratchGuid)
         {
             if (scratch)
                 panic("ambiguous storage test scratch partition");
             scratch = partition.first;
         }
+        if (partition.typeGuid == persistentDataGuid)
+            data = partition;
+        if (partition.typeGuid == testFatGuid)
+        {
+            if (fat.sectors)
+                panic("ambiguous FAT test partition");
+            fat = partition;
+        }
+    }
     if (!scratch)
         return;
     ubyte[512] original, pattern, readback;
@@ -139,4 +253,8 @@ void storageTest(ref StorageService service, ref Vfs root) @nogc nothrow
     if (flushResult == Result.ok)
         line("PASS managed VirtIO block flush");
     line("PASS hardware block write read and restore");
+    if (data.sectors)
+        testPersistent(disk, data, root);
+    if (fat.sectors)
+        testFat(disk, fat, root);
 }

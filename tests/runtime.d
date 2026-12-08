@@ -7,10 +7,11 @@ import kernel.sync : Mutex, SpinLock;
 import kernel.task.model : Scheduler, ThreadState;
 import kernel.task.process;
 import servers.storage.partition;
+import servers.vfs.persistent : PersistentFiles, persistentMarker;
 
 alias Report = void function(const(char)[]) @nogc nothrow;
 
-align(4096) private __gshared ubyte[128 * 512] disk;
+align(4096) private __gshared ubyte[PersistentFiles.volumeSectors * 512] disk;
 
 private Result diskRead(ulong context, ulong sector, ubyte[] output) @nogc nothrow
 {
@@ -19,6 +20,20 @@ private Result diskRead(ulong context, ulong sector, ubyte[] output) @nogc nothr
     foreach (i; 0 .. 512)
         output[i] = disk[cast(size_t)(sector * 512) + i];
     return Result.ok;
+}
+
+private Result diskWrite(ulong context, ulong sector, const(ubyte)[] input) @nogc nothrow
+{
+    if (context != cast(ulong) disk.ptr || sector >= disk.length / 512 || input.length != 512)
+        return Result.invalid;
+    foreach (index; 0 .. 512)
+        disk[sector * 512 + index] = input[index];
+    return Result.ok;
+}
+
+private Result diskFlush(ulong context) @nogc nothrow
+{
+    return context == cast(ulong) disk.ptr ? Result.ok : Result.invalid;
 }
 
 private void writeGptHeader(ulong location, ulong alternate, ulong entries, uint checksum) @nogc nothrow
@@ -144,7 +159,7 @@ uint runtimeContracts(Report report) @nogc nothrow
     disk[458] = 3;    // sector count
     disk[510] = 0x55;
     disk[511] = 0xaa;
-    BlockDevice device = BlockDevice(cast(ulong) disk.ptr, disk.length / 512, &diskRead, null);
+    BlockDevice device = BlockDevice(cast(ulong) disk.ptr, 128, &diskRead, null);
     PartitionTable table;
     check(table.discover(device) == Result.ok && table.scheme == PartitionScheme.mbr
             && table.count == 1 && table.partitions[0].first == 2
@@ -183,6 +198,37 @@ uint runtimeContracts(Report report) @nogc nothrow
     disk[450] = 0;
     check(table.discover(device) == Result.invalid, "FAIL GPT missing protective MBR accepted");
     report("PASS MBR/GPT partition geometry and checksum contracts");
+
+    disk[] = 0;
+    disk[0 .. persistentMarker.length] = cast(const(ubyte)[]) persistentMarker;
+    device.sectors = disk.length / 512;
+    device.writeSector = &diskWrite;
+    device.flushSectors = &diskFlush;
+    PersistentFiles volume;
+    enum path = "/data/recovery";
+    enum oldData = cast(const(ubyte)[]) "committed data";
+    enum newData = cast(const(ubyte)[]) "replacement!!!";
+    size_t count;
+    ubyte[32] output;
+    check(volume.mount(device, 0, device.sectors) == Result.ok && volume.create(path) == Result.ok
+            && volume.write(path, 0, oldData, count) == Result.ok && count == oldData.length
+            && volume.write(path, 0, newData, count) == Result.ok && count == newData.length,
+            "FAIL persistent create and replace");
+    volume = PersistentFiles.init;
+    ulong bytes;
+    check(volume.mount(device, 0, device.sectors) == Result.ok
+            && volume.read(path, 0, output[], count, &bytes) == Result.ok
+            && bytes == newData.length && output[0 .. count] == newData, "FAIL persistent remount");
+    disk[7 * 512] ^= 1;
+    volume = PersistentFiles.init;
+    check(volume.mount(device, 0, device.sectors) == Result.ok
+            && volume.read(path, 0, output[], count, &bytes) == Result.ok
+            && bytes == oldData.length && output[0 .. count] == oldData, "FAIL persistent older bank recovery");
+    check(volume.remove(path) == Result.ok, "FAIL persistent remove");
+    volume = PersistentFiles.init;
+    check(volume.mount(device, 0, device.sectors) == Result.ok
+            && volume.read(path, 0, output[], count) == Result.notFound, "FAIL persistent deletion remount");
+    report("PASS persistent file update and damaged-bank recovery contracts");
 
     return failures;
 }

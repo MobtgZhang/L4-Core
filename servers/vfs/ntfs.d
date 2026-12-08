@@ -360,7 +360,7 @@ struct Ntfs
         return Result.notFound;
     }
 
-    Result read(const(char)[] path, ulong offset, ubyte[] output, out size_t count) @nogc nothrow
+    Result read(const(char)[] path, ulong offset, ubyte[] output, out size_t count, ulong* fileBytes = null) @nogc nothrow
     {
         count = 0;
         if (!mounted || !validDiskPath(path))
@@ -397,8 +397,12 @@ struct Ntfs
         {
             const(ubyte)[] value;
             result = resident(attribute, value);
-            if (result != Result.ok || offset >= value.length)
+            if (result != Result.ok)
                 return result;
+            if (fileBytes !is null)
+                *fileBytes = value.length;
+            if (offset >= value.length)
+                return Result.ok;
             count = output.length < value.length - offset ? output.length : cast(size_t)(value.length - offset);
             foreach (index; 0 .. count)
                 output[index] = value[cast(size_t) offset + index];
@@ -406,6 +410,10 @@ struct Ntfs
         }
         Stream data;
         result = stream(attribute, data);
-        return result == Result.ok ? readStream(data, offset, output, count) : result;
+        if (result != Result.ok)
+            return result;
+        if (fileBytes !is null)
+            *fileBytes = data.bytes;
+        return readStream(data, offset, output, count);
     }
 }

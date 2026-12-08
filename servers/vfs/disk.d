@@ -9,6 +9,7 @@ import servers.vfs.fat32;
 import servers.vfs.ntfs;
 
 enum FilesystemKind : ubyte { none, fat16, fat32, ntfs, ext2, ext3, ext4 }
+enum DiskAccess : ubyte { readOnly, overwrite }
 
 /// Device-independent filesystem dispatch. Partition selection is explicit;
 /// mount never scans arbitrary sectors or guesses a filesystem after corruption.
@@ -22,9 +23,12 @@ struct DiskFilesystem
 
     FilesystemKind kind() const @nogc nothrow { return kind_; }
 
-    Result mount(BlockDevice device, ulong first = 0, ulong sectors = 0) @nogc nothrow
+    Result mount(BlockDevice device, ulong first = 0, ulong sectors = 0,
+            DiskAccess access = DiskAccess.readOnly) @nogc nothrow
     {
         this = DiskFilesystem.init;
+        if (access != DiskAccess.readOnly && access != DiskAccess.overwrite)
+            return Result.invalid;
         Volume view;
         auto result = view.attach(device, first, sectors);
         if (result != Result.ok)
@@ -36,6 +40,8 @@ struct DiskFilesystem
         FilesystemKind selected;
         if (boot[3 .. 11] == cast(const(ubyte)[]) "NTFS    ")
         {
+            if (access != DiskAccess.readOnly)
+                return Result.unsupported;
             selected = FilesystemKind.ntfs;
             result = ntfs.mount(device, first, view.sectors);
         }
@@ -47,6 +53,8 @@ struct DiskFilesystem
                 return result;
             if (le16(magic[], 0) == 0xef53)
             {
+                if (access != DiskAccess.readOnly)
+                    return Result.unsupported;
                 result = ext.mount(device, first, view.sectors);
                 selected = ext.extents ? FilesystemKind.ext4
                     : ext.journal ? FilesystemKind.ext3 : FilesystemKind.ext2;
@@ -56,14 +64,14 @@ struct DiskFilesystem
                 if (le16(boot[], 22) == 0)
                 {
                     selected = FilesystemKind.fat32;
-                    result = fat32.mount(device, first, view.sectors);
+                    result = fat32.mount(device, first, view.sectors, access == DiskAccess.overwrite);
                 }
                 else
                 {
                     selected = FilesystemKind.fat16;
                     // FAT16 owns a device bounded to the selected partition end.
                     device.sectors = first + view.sectors;
-                    result = fat16.mount(device, first);
+                    result = fat16.mount(device, first, access == DiskAccess.overwrite);
                 }
             }
             else
@@ -88,23 +96,45 @@ struct DiskFilesystem
 
     Result read(scope const(char)[] path, ulong offset, ubyte[] output, out size_t count) @nogc nothrow
     {
+        return readFile(path, offset, output, count, null);
+    }
+
+    Result readFile(scope const(char)[] path, ulong offset, ubyte[] output, out size_t count,
+            ulong* fileBytes) @nogc nothrow
+    {
         count = 0;
         if (!validDiskPath(path))
             return Result.invalid;
         final switch (kind_)
         {
         case FilesystemKind.none: return Result.invalid;
-        case FilesystemKind.fat16: return fat16.read(path[1 .. $], offset, output, count);
-        case FilesystemKind.fat32: return fat32.read(path, offset, output, count);
-        case FilesystemKind.ntfs: return ntfs.read(path, offset, output, count);
+        case FilesystemKind.fat16: return fat16.read(path[1 .. $], offset, output, count, fileBytes);
+        case FilesystemKind.fat32: return fat32.read(path, offset, output, count, fileBytes);
+        case FilesystemKind.ntfs: return ntfs.read(path, offset, output, count, fileBytes);
         case FilesystemKind.ext2, FilesystemKind.ext3, FilesystemKind.ext4:
-            return ext.read(path, offset, output, count);
+            return ext.read(path, offset, output, count, fileBytes);
         }
     }
 
-    Result write(const(char)[] path, ulong offset, const(ubyte)[] input, out size_t count) @nogc nothrow
+    Result fileSize(scope const(char)[] path, out ulong bytes) @nogc nothrow
+    {
+        size_t count;
+        return readFile(path, 0, null, count, &bytes);
+    }
+
+    Result write(scope const(char)[] path, ulong offset, scope const(ubyte)[] input,
+            out size_t count) @nogc nothrow
     {
         count = 0;
-        return kind_ == FilesystemKind.none || !validDiskPath(path) ? Result.invalid : Result.unsupported;
+        if (!validDiskPath(path))
+            return Result.invalid;
+        final switch (kind_)
+        {
+        case FilesystemKind.none: return Result.invalid;
+        case FilesystemKind.fat16: return fat16.write(path[1 .. $], offset, input, count);
+        case FilesystemKind.fat32: return fat32.write(path, offset, input, count);
+        case FilesystemKind.ntfs, FilesystemKind.ext2, FilesystemKind.ext3, FilesystemKind.ext4:
+            return Result.unsupported;
+        }
     }
 }

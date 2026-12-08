@@ -170,14 +170,15 @@ struct Vfs
         return Result.exhausted;
     }
 
-    Result mountDisk(const(char)[] path, BlockDevice device, ulong first = 0, ulong sectors = 0) @nogc nothrow
+    Result mountDisk(const(char)[] path, BlockDevice device, ulong first = 0, ulong sectors = 0,
+            DiskAccess access = DiskAccess.readOnly) @nogc nothrow
     {
         Mount* slot;
         auto result = mountSlot(path, slot);
         if (result != Result.ok)
             return result;
         DiskFilesystem candidate;
-        result = candidate.mount(device, first, sectors);
+        result = candidate.mount(device, first, sectors, access);
         if (result != Result.ok)
             return result;
         slot.disk = candidate;
@@ -190,11 +191,12 @@ struct Vfs
     /** Mount an explicitly selected MBR/GPT partition. Discovery and format
      * detection remain separate so a corrupt table cannot silently mount a
      * different range. */
-    Result mountPartition(const(char)[] path, BlockDevice device, Partition partition) @nogc nothrow
+    Result mountPartition(const(char)[] path, BlockDevice device, Partition partition,
+            DiskAccess access = DiskAccess.readOnly) @nogc nothrow
     {
         if (!partition.sectors)
             return Result.invalid;
-        return mountDisk(path, device, partition.first, partition.sectors);
+        return mountDisk(path, device, partition.first, partition.sectors, access);
     }
 
     Result unmount(const(char)[] path) @nogc nothrow
@@ -311,22 +313,31 @@ struct Vfs
         return root.read(relative, offset, output, size);
     }
 
-    Result read(scope const(char)[] path, ulong offset, ubyte[] output, out size_t size) @nogc nothrow
+    Result fileSize(scope const(char)[] path, out ulong bytes) @nogc nothrow
+    {
+        size_t count;
+        return read(path, 0, null, count, &bytes);
+    }
+
+    Result read(scope const(char)[] path, ulong offset, ubyte[] output, out size_t size,
+            ulong* fileBytes = null) @nogc nothrow
     {
         size = 0;
         if (!validPath(path))
             return Result.invalid;
         if (persistent.mounted() && PersistentFiles.includes(path))
-            return persistent.read(path, offset, output, size);
+            return persistent.read(path, offset, output, size, fileBytes);
         const(char)[] relative;
         auto disk = filesystemFor(path, relative);
         if (disk !is null)
-            return disk.read(relative, offset, output, size);
+            return disk.readFile(relative, offset, output, size, fileBytes);
         int i = find(path);
         if (i < 0)
             return Result.notFound;
         if (nodes[i].kind != NodeKind.file)
             return Result.invalid;
+        if (fileBytes !is null)
+            *fileBytes = nodes[i].length;
         if (offset >= nodes[i].length)
             return Result.ok;
         size = nodes[i].length - cast(size_t) offset;
@@ -345,8 +356,9 @@ struct Vfs
         if (persistent.mounted() && PersistentFiles.includes(path))
             return persistent.write(path, offset, input, size);
         const(char)[] relative;
-        if (filesystemFor(path, relative) !is null)
-            return Result.unsupported;
+        auto disk = filesystemFor(path, relative);
+        if (disk !is null)
+            return disk.write(relative, offset, input, size);
         int i = find(path);
         if (i < 0)
             return Result.notFound;

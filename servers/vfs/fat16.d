@@ -2,9 +2,11 @@ module servers.vfs.fat16;
 
 import abi.native;
 import drivers.block.device;
+import servers.vfs.fat_write;
+import servers.vfs.volume : Volume;
 
 /**
- * Read-only FAT16 volume, with 512-byte sectors and root-directory 8.3 names.
+ * FAT16 volume with 512-byte sectors and root-directory 8.3 names.
  *
  * The caller owns the underlying BlockDevice and serializes access. No pointers
  * into device buffers escape this module. A failed mount leaves the volume
@@ -23,6 +25,7 @@ struct Fat16
     private ushort rootEntries;
     private ubyte sectorsPerCluster;
     private bool mounted;
+    private FatOverwrite writer;
 
     private static ushort le16(const(ubyte)[] bytes, size_t offset) @nogc nothrow
     {
@@ -35,7 +38,7 @@ struct Fat16
     }
 
     /// Start is a sector offset, allowing a partition manager to select a volume.
-    Result mount(BlockDevice device, ulong start = 0) @nogc nothrow
+    Result mount(BlockDevice device, ulong start = 0, bool overwrite = false) @nogc nothrow
     {
         this = Fat16.init;
         if (start >= device.sectors)
@@ -79,6 +82,14 @@ struct Fat16
         clusters = clusterCount;
         rootEntries = cast(ushort) entries;
         sectorsPerCluster = cast(ubyte) clusterSectors;
+        if (overwrite)
+        {
+            writer = FatOverwrite(Volume(device, start, total), reserved, fatSectors, fats, data,
+                    clusters, clusterSectors, 0, root, entries);
+            result = writer.writable();
+            if (result != Result.ok)
+                return result;
+        }
         mounted = true;
         return Result.ok;
     }
@@ -149,9 +160,8 @@ struct Fat16
         return dot && extension == 0 ? Result.invalid : Result.ok;
     }
 
-    private Result lookup(const(char)[] name, out uint first, out uint length) @nogc nothrow
+    private Result lookup(const(char)[] name, out FatFile file) @nogc nothrow
     {
-        first = length = 0;
         if (!mounted)
             return Result.invalid;
         ubyte[11] key;
@@ -177,8 +187,8 @@ struct Fat16
                 continue;
             if (le16(buffer[], offset + 20) != 0)
                 return Result.invalid; // FAT16 has no high cluster word.
-            first = le16(buffer[], offset + 26);
-            length = le32(buffer[], offset + 28);
+            file = FatFile(le16(buffer[], offset + 26), le32(buffer[], offset + 28), attributes,
+                    cast(ulong)(rootStart + entry / 16) * 512 + offset);
             return Result.ok;
         }
         return Result.notFound;
@@ -210,18 +220,23 @@ struct Fat16
 
     /// Read at most output.length bytes. EOF is ok with count zero.
     /// A media IO error can leave a counted prefix; metadata errors leave count zero.
-    Result read(const(char)[] name, ulong offset, ubyte[] output, out size_t count) @nogc nothrow
+    Result read(const(char)[] name, ulong offset, ubyte[] output, out size_t count, ulong* fileBytes = null) @nogc nothrow
     {
         count = 0;
-        uint first, length;
-        auto result = lookup(name, first, length);
+        FatFile file;
+        auto result = lookup(name, file);
         if (result != Result.ok)
             return result;
-        result = validateChain(first, length);
-        if (result != Result.ok || offset >= length || output.length == 0)
+        auto length = file.length;
+        result = validateChain(file.first, length);
+        if (result != Result.ok)
             return result;
+        if (fileBytes !is null)
+            *fileBytes = length;
+        if (offset >= length || output.length == 0)
+            return Result.ok;
         uint clusterBytes = sectorsPerCluster * 512U;
-        uint current = first;
+        uint current = file.first;
         foreach (skip; 0 .. offset / clusterBytes)
         {
             uint next;
@@ -258,5 +273,18 @@ struct Fat16
             }
         }
         return Result.ok;
+    }
+
+    Result write(scope const(char)[] name, ulong offset, scope const(ubyte)[] input,
+            out size_t count) @nogc nothrow
+    {
+        count = 0;
+        if (!mounted || !writer.copies)
+            return Result.unsupported;
+        FatFile file;
+        auto result = lookup(name, file);
+        if (result == Result.ok)
+            result = validateChain(file.first, file.length);
+        return result == Result.ok ? writer.write(file, offset, input, count) : result;
     }
 }

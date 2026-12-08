@@ -281,7 +281,7 @@ struct ExtFilesystem
         return Result.notFound;
     }
 
-    Result read(const(char)[] path, ulong offset, ubyte[] output, out size_t count) @nogc nothrow
+    Result read(const(char)[] path, ulong offset, ubyte[] output, out size_t count, ulong* fileBytes = null) @nogc nothrow
     {
         count = 0;
         if (!mounted || !validDiskPath(path))
@@ -308,6 +308,8 @@ struct ExtFilesystem
         if ((le16(node[], 0) & 0xf000) != 0x8000)
             return Result.unsupported; // Never silently follow a symlink.
         ulong bytes = length(node[]);
+        if (fileBytes !is null)
+            *fileBytes = bytes;
         if (offset >= bytes)
             return Result.ok;
         size_t wanted = output.length;
