@@ -6,8 +6,10 @@ ARCH ?= x86_64
 CPUS ?= 2
 QEMU_DISPLAY ?= gtk
 QEMU_TMPDIR ?= /tmp
+L4_REFERENCE_LOG ?= build/fiasco-ipc-probe.log
+L4_NATIVE_LOG ?= build/x86_64/qemu.log
 
-.PHONY: build build-all run test test-fs test-repro check help
+.PHONY: build build-all run test test-fs test-repro test-l4-diff check help
 
 build:
 	$(PYTHON) tools/build.py "$(ARCH)"
@@ -30,6 +32,9 @@ test-fs:
 test-repro:
 	$(PYTHON) tools/test_reproducible_images.py "$(ARCH)"
 
+test-l4-diff:
+	$(PYTHON) tools/check_l4_diff.py "$(L4_REFERENCE_LOG)" "$(L4_NATIVE_LOG)"
+
 check: build
 	@mkdir -p "$(QEMU_TMPDIR)"
 	TMPDIR="$(QEMU_TMPDIR)" $(PYTHON) tools/qemu.py "$(ARCH)" --screenshots --exercise-menu --cpus "$(CPUS)"
@@ -43,6 +48,7 @@ help:
 	@echo 'make test                  Run host contract tests'
 	@echo 'make test-fs               Test all six disk filesystem formats'
 	@echo 'make test-repro [ARCH=all] Compare hashes of two clean image builds'
+	@echo 'make test-l4-diff          Compare Fiasco and Native IPC guest logs'
 	@echo 'make check [ARCH=all]       Build and verify UEFI, kernel and screenshots'
 	@echo 'Variables: PYTHON=python3 ARCH=x86_64 CPUS=2 QEMU_DISPLAY=gtk'
 	@echo 'QEMU_TMPDIR defaults to /tmp for GUI and QMP temporary files'

@@ -1,0 +1,12 @@
+modaddr 0x01100000
+default-bootstrap bootstrap
+default-kernel fiasco
+
+entry l4-core-ipc-probe
+roottask moe --init=rom/l4-core-ipc-probe
+module l4re
+module l4-core-ipc-probe
+
+entry[no-defaults] map-util
+bootstrap bootstrap
+kernel test_map_util -utest_opts=02000001
