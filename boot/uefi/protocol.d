@@ -14,6 +14,7 @@ enum Status deviceError = errorBit | 7;
 enum BootService : size_t
 {
     allocatePages = 2,
+    freePages = 3,
     getMemoryMap = 4,
     allocatePool = 5,
     freePool = 6,

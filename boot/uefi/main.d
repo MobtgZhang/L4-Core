@@ -20,6 +20,8 @@ extern (C) void boot_halt() @nogc nothrow;
 
 void print(scope const(char)[] text)
 {
+    if (system.output is null)
+        return;
     wchar[128] buf;
     size_t used;
     foreach (c; text)
@@ -56,7 +58,13 @@ void hex(ulong value)
 
 Status pages(ulong number, out ulong address)
 {
-    return call(system.boot.f[BootService.allocatePages], 0, 2, number, cast(ulong)&address);
+    return call(system.boot.f[BootService.allocatePages], 0, MemoryKind.loaderData, number, cast(ulong)&address);
+}
+
+private void freePages(ulong address, ulong number)
+{
+    if (number)
+        call(system.boot.f[BootService.freePages], address, number);
 }
 
 Status readFile(File* root, const(wchar)* path, out ubyte[] contents)
@@ -66,27 +74,32 @@ Status readFile(File* root, const(wchar)* path, out ubyte[] contents)
     auto status = call(root.open, cast(ulong) root, cast(ulong)&f, cast(ulong) path, 1, 0);
     if (status)
         return status;
-    ulong address;
-    status = pages(2048, address); // Bounded 8 MiB image, retained until kernel owns memory.
-    if (status)
-    {
+    scope (exit)
         call(f.close, cast(ulong) f);
-        return status;
-    }
-    ulong size = 8 * 1024 * 1024;
-    status = call(f.read, cast(ulong) f, cast(ulong)&size, address);
-    if (!status && size == 8 * 1024 * 1024)
-    {
-        ubyte extra;
-        ulong one = 1;
-        auto more = call(f.read, cast(ulong) f, cast(ulong)&one, cast(ulong)&extra);
-        if (more || one)
-            status = invalidParameter;
-    }
-    call(f.close, cast(ulong) f);
+    auto file = cast(ulong) f;
+    ulong size;
+    status = call(f.setPosition, file, ulong.max);
     if (!status)
-        contents = (cast(ubyte*) address)[0 .. cast(size_t) size];
-    return status;
+        status = call(f.getPosition, file, cast(ulong)&size);
+    if (!status)
+        status = call(f.setPosition, file, 0);
+    if (status)
+        return status;
+    if (!size || size > maxInitrdBytes)
+        return invalidParameter;
+    ulong address, pageCount = (size + 4095) / 4096;
+    status = pages(pageCount, address);
+    if (status)
+        return status;
+    ulong read = size;
+    status = call(f.read, file, cast(ulong)&read, address);
+    if (status || read != size)
+    {
+        freePages(address, pageCount);
+        return status ? status : deviceError;
+    }
+    contents = (cast(ubyte*) address)[0 .. cast(size_t) size];
+    return success;
 }
 
 bool menu()
@@ -102,6 +115,8 @@ bool menu()
     }
     else
         print("GOP unavailable: using firmware text console.\n");
+    if (system.input is null)
+        return true;
     // Use an EFI timer event so WaitForEvent can dispatch console callbacks.
     // Stall alone does not drive every firmware's asynchronous input stack.
     void* timer;
@@ -203,8 +218,9 @@ extern (C) ulong efi_main(void* handle, SystemTable* table)
 {
     imageHandle = handle;
     system = table;
-    if (table is null || table.boot is null || table.output is null || table.input is null)
+    if (table is null || table.boot is null)
         return invalidParameter;
+    verbose = false;
     call(system.boot.f[BootService.setWatchdogTimer], 0, 0, 0, 0); // Disable watchdog.
     if (!menu())
         return success;
@@ -223,27 +239,40 @@ extern (C) ulong efi_main(void* handle, SystemTable* table)
     status = call(fs.openVolume, cast(ulong) fs, cast(ulong)&root);
     if (status)
         return fail("OpenVolume", status);
+    scope (exit)
+        if (root !is null)
+            call(root.close, cast(ulong) root);
     ubyte[] kernel;
     status = readFile(root, "\\kernel.elf"w.ptr, kernel);
     if (status)
         return fail("Read kernel.elf", status);
+    scope (exit)
+        freePages(cast(ulong) kernel.ptr, (kernel.length + 4095) / 4096);
     ElfPlan plan;
     if (inspectElf(kernel, plan) != Result.ok)
         return fail("Invalid/unsupported kernel ELF", invalidParameter);
     ulong kernelBase = plan.base;
     // Preserve the requested address: AllocateAddress must never silently relocate ELF.
-    status = call(system.boot.f[BootService.allocatePages],
-            2, 1, (plan.end - plan.base) / 4096, cast(ulong)&kernelBase);
-    if (status || kernelBase != plan.base)
-        return fail("Allocate kernel physical address", status ? status : invalidParameter);
+    ulong kernelPages = (plan.end - plan.base) / 4096;
+    status = call(system.boot.f[BootService.allocatePages], 2, MemoryKind.loaderCode, kernelPages, cast(ulong)&kernelBase);
+    if (status)
+        return fail("Allocate kernel physical address", status);
+    scope (exit)
+        freePages(kernelBase, kernelPages);
+    if (kernelBase != plan.base)
+        return fail("Allocate kernel physical address", invalidParameter);
     (cast(ubyte*) kernelBase)[0 .. cast(size_t)(plan.end - plan.base)] = 0;
     foreach (ref p; plan.segments[0 .. plan.count])
         (cast(ubyte*) p.physical)[0 .. cast(size_t) p.fileSize] = kernel[cast(
                 size_t) p.offset .. cast(size_t)(p.offset + p.fileSize)];
+    freePages(cast(ulong) kernel.ptr, (kernel.length + 4095) / 4096);
+    kernel = null;
     ulong arena;
     status = pages(256, arena); // 1 MiB: BootInfo, final map, normalized map, private kernel stack.
     if (status)
         return fail("Allocate handoff arena", status);
+    scope (exit)
+        freePages(arena, 256);
     (cast(ubyte*) arena)[0 .. 1024 * 1024] = 0;
     auto info = cast(BootInfo*) arena;
     info.magic = bootMagic;
@@ -257,6 +286,8 @@ extern (C) ulong efi_main(void* handle, SystemTable* table)
     info.reservedSize = 1024 * 1024;
     status = prepareHandoff(system.boot.f[BootService.allocatePages], info,
             system.boot.f[BootService.locateProtocol]);
+    scope (exit)
+        freePages(info.apTrampoline, cast(ulong)(info.apTrampoline != 0));
     if (status)
         return fail("Architecture handoff resources", status);
     info.memoryMap = arena + 256 * 1024;
@@ -273,9 +304,12 @@ extern (C) ulong efi_main(void* handle, SystemTable* table)
     status = readFile(root, "\\initrd.tar"w.ptr, initrd);
     if (status)
         return fail("Read initrd.tar", status);
+    scope (exit)
+        freePages(cast(ulong) initrd.ptr, (initrd.length + 4095) / 4096);
     info.initrdBase = cast(ulong) initrd.ptr;
     info.initrdSize = initrd.length;
     call(root.close, cast(ulong) root);
+    root = null;
     if (verbose)
     {
         print("DIAGNOSTICS kernel entry=");
@@ -298,7 +332,7 @@ extern (C) ulong efi_main(void* handle, SystemTable* table)
         status = call(system.boot.f[BootService.getMemoryMap],
                 cast(ulong)&bytes, arena + 4096, cast(ulong)&key,
                 cast(ulong)&stride, cast(ulong)&descriptorVersion);
-        if (status || stride < Descriptor.sizeof || bytes % stride || bytes == 0
+        if (status || stride < Descriptor.sizeof || stride % 8 || bytes > 128 * 1024 || bytes % stride || bytes == 0
                 || bytes / stride > 1024)
         {
             if (exitAttempted)
