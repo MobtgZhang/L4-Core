@@ -7,25 +7,39 @@ This is a working development prototype, not a complete L4Re port.
 
 ## `uname -a` on four architectures
 
-The gallery shows QEMU's native VGA console after UEFI Boot Services exit. The
-bootstrap user program runs the `uname -a` diagnostic automatically through the
-native `uname` syscall and prints the result to the managed console. The `$`
-prompt is part of the diagnostic output.
+Each screenshot comes from a passing four-vCPU QEMU run and shows the native
+VGA console after UEFI Boot Services exit. The bootstrap user program runs the
+`uname -a` diagnostic through the Native `uname` syscall and prints it to the
+managed console. The `$` prompt is part of the diagnostic output, not an
+interactive shell. Select any of the four screenshots to open it at full size.
 
 <table>
   <tr>
-    <td align="center" width="50%"><code>x86_64</code><br><a href="assets/uname-x86_64.png"><img src="assets/uname-x86_64.png" alt="Native uname -a output ending in x86_64" width="512"></a></td>
-    <td align="center" width="50%"><code>aarch64</code><br><a href="assets/uname-aarch64.png"><img src="assets/uname-aarch64.png" alt="Native uname -a output ending in aarch64" width="512"></a></td>
+    <td align="center" width="50%">
+      <strong>x86-64</strong><br>
+      <a href="assets/uname-x86_64.png"><img src="assets/uname-x86_64.png" alt="Native uname -a output ending in x86_64" width="512"></a>
+    </td>
+    <td align="center" width="50%">
+      <strong>AArch64</strong><br>
+      <a href="assets/uname-aarch64.png"><img src="assets/uname-aarch64.png" alt="Native uname -a output ending in aarch64" width="512"></a>
+    </td>
   </tr>
   <tr>
-    <td align="center" width="50%"><code>riscv64</code><br><a href="assets/uname-riscv64.png"><img src="assets/uname-riscv64.png" alt="Native uname -a output ending in riscv64" width="512"></a></td>
-    <td align="center" width="50%"><code>loongarch64</code><br><a href="assets/uname-loongarch64.png"><img src="assets/uname-loongarch64.png" alt="Native uname -a output ending in loongarch64" width="512"></a></td>
+    <td align="center" width="50%">
+      <strong>RISC-V64</strong><br>
+      <a href="assets/uname-riscv64.png"><img src="assets/uname-riscv64.png" alt="Native uname -a output ending in riscv64" width="512"></a>
+    </td>
+    <td align="center" width="50%">
+      <strong>LoongArch64</strong><br>
+      <a href="assets/uname-loongarch64.png"><img src="assets/uname-loongarch64.png" alt="Native uname -a output ending in loongarch64" width="512"></a>
+    </td>
   </tr>
 </table>
 
 The reported identity is `L4-Core l4-core 0.1.0-dev SMP BetterC <machine>`.
-The four PNGs are intentional documentation assets. Build images, font binaries,
-logs, temporary scripts, and design reports are excluded from publication.
+These screenshots demonstrate the QEMU boot and userspace paths, not bare-metal
+compatibility. Only the four gallery PNGs are kept as documentation captures;
+build images, font binaries, logs, temporary scripts and design reports stay local.
 
 ## Implemented features
 
@@ -35,7 +49,8 @@ logs, temporary scripts, and design reports are excluded from publication.
   setups can use a validated UEFI framebuffer or the serial console.
 - Physical page allocation, architecture page tables, demand paging, checked
   cross-page copies, anonymous memory protection, and exit reclamation of user
-  images, stacks, heap frames, page tables, and kernel stacks.
+  images, stacks, heap frames, page tables, and kernel stacks. The kernel also
+  reclaims the initrd backing pages after import.
 - Two isolated D tasks loaded from `/boot/init.elf` on the EXT4 root with separate
   executable, read-only, and writable segments. Native syscalls, timer preemption,
   user exception containment, and IPC deadlines.
@@ -43,25 +58,39 @@ logs, temporary scripts, and design reports are excluded from publication.
   and synchronous IPC call/reply with cancellation.
 - Firmware CPU topology discovery, auxiliary CPU startup, shared locks, and
   persistent AP work queues with generation-tagged tickets and queued-job cancellation.
+  All four architectures run preemptible userspace on auxiliary CPUs and support
+  task migration, affinity masks and IPI-acknowledged remote task cancellation.
+  x86-64 supports xAPIC and x2APIC.
 - Capability-scoped spawning from a static ELF on the disk root, with two child
-  slots, exit/reap bookkeeping, and parent-mediated anonymous page faults.
-- A source adapter for one-word `l4_ipc_call`, exercised by a freestanding C
-  client on each architecture.
+  slots, parent-controlled cancellation and blocking exit waits. An independent
+  userspace pager can supply private anonymous pages from immutable frame capabilities.
+  Tasks can also share immutable frames through read-only mappings. Revocation
+  quiesces the CPUs using affected address spaces before removing those mappings.
+- A supervisor direct map for available RAM, supporting user backing pages beyond
+  the bootstrap identity window on the paged ports.
+- Private capability-scoped IPC endpoints and a C source adapter for L4Sys
+  call, send, wait and implicit reply. Messages carry labels and up to eight
+  untyped words. C client and server probes exercise the 64-bit UTCB layout.
 - Initrd and RAM VFS, component-prefix mount routing, owner-bound file handles,
-  exit cleanup, and writable `/tmp` files.
+  size queries, end-relative seek, exit cleanup, and writable `/tmp` files.
 - Managed VirtIO PCI block IO and flush behind configured bridges, verified ELF
-  root selection across block devices, and read-only FAT16, FAT32, NTFS, EXT2,
-  EXT3, and EXT4 readers.
+  root selection across block devices, and FAT16, FAT32, NTFS, EXT2, EXT3, and
+  EXT4 readers. FAT16/32 support opt-in fixed-size in-place overwrites.
+- A separate userspace EXT root reader serves bounded reads over a Native IPC
+  endpoint. A revocable capability restricts its sector reads to the root partition.
+- On x86-64, VirtIO block queue MSI-X notifications reach an authorized user
+  task with wait, timeout, rearm and revocation.
 - Default EXT4 root with Sarasa, Iosevka, IBM Plex, and Recursive fonts installed.
 - Native `uname` identity returned through checked user-memory copies.
 
-VFS and device services run inside the kernel. User tasks execute on the boot CPU
-while auxiliary CPUs execute independent kernel jobs. Open work includes
-cross-core user scheduling and TLB shootdown, general ELF loading and pager
-services, write support and journal replay for standard disk filesystems,
-IRQ-driven drivers, IOMMU isolation, and L4Re Runtime compatibility. The platform
-matrix covers QEMU q35 and virt machines. See the [runtime management guide](docs/runtime-management.md)
-and the [L4Sys adapter reference](docs/l4sys.md).
+The main VFS namespace and device drivers still run inside the kernel. Open
+work includes concurrent threads in one address space and their TLB shootdown,
+writable dataspaces, FAT allocation and recovery, NTFS/EXT writes, driver
+isolation with IOMMUs, IRQ routing on the other targets, and the L4Re Runtime.
+The platform matrix covers QEMU q35 and virt machines, with x86-64 KVM
+coverage. Four-architecture bare-metal validation is pending. See the
+[runtime management guide](docs/runtime-management.md), [L4Sys adapter reference](docs/l4sys.md),
+and [Fiasco reference tests](tests/reference/fiasco/README.md).
 
 ## Build and run
 
@@ -113,16 +142,19 @@ make test                       # Hosted contracts and concurrent lock stress
 make test-fs                    # Real mkfs fixtures and malformed disk metadata
 make build-all                  # Build and check all four EFI/kernel images
 make test-repro ARCH=all        # Compare complete disk hashes from two builds
-make check ARCH=all CPUS=4       # UEFI, VGA pixels, user tasks, IO, and AP work
+make check ARCH=all CPUS=4       # UEFI, VGA, task migration, paging, and storage
 make check ARCH=all CPUS=1       # Single-CPU path
+make test-l4-diff                # Compare existing Fiasco and Native IPC logs
 ```
 
 QEMU checks require `BOOT TEST PASS`, architecture-specific `uname` output,
 actual user demand faults, memory ownership and reclamation, file/device IO,
 ELF child creation and paging, L4Sys adapter calls, IPC timeouts, and exception
-containment. Multi-CPU runs also require concurrent
-AP job completion. Screenshot checks validate the GOP menu, native VGA colors,
-and Sarasa glyph pixels, including the `uname` result. Timeouts fail the test.
+containment. Multi-CPU runs also require AP job completion, userspace migration,
+and hardware write protection after a mapping downgrade. Screenshot checks
+validate the GOP menu, native VGA colors, and Sarasa glyph pixels, including the
+`uname` result. Timeouts fail the test. See the [Fiasco reference run
+instructions](tests/reference/fiasco/README.md) to generate the IPC comparison logs.
 
 Results are written to `build/<arch>/qemu-result.json` and `qemu.log`; screenshots
 are `gop-menu.png`, `firmware-memory-map.png`, and `kernel-vga.png`. To refresh
@@ -140,8 +172,9 @@ the kernel selects the Linux filesystem partition on the separate VirtIO GPT dis
 mounts EXT4, and validates the architecture-specific D bootstrap ELF before mapping
 its executable pages. The GPT image also includes a marked partition for the
 experimental `/data` file store. The store supports up to 16 flat files of 2 KiB
-each and uses two checksummed copies per file. Recovery across interrupted writes
-still needs dedicated validation. Block-write checks run on a separate scratch
+each and uses two checksummed copies per file. Hosted tests cover remount and
+fallback after corruption of the latest copy. Recovery after physical power loss
+remains unverified. Block-write checks run on a separate scratch
 partition and restore the original sector contents.
 Build manifests record compiler versions and SHA-256 hashes under `build/`.
 The reproducibility check compares the manifest, FAT ESP and GPT data disk
@@ -163,18 +196,21 @@ Further documentation:
 - [Filesystem formats, partition mounts, and read-only limits](docs/filesystems.md)
 - [Native syscall ABI](docs/native-abi.md)
 - [Runtime management and current limits](docs/runtime-management.md)
+- [Fiasco and L4Re source analysis and test gates](docs/l4-upstream-analysis.md)
 - [Font sources, licenses, and reproducible glyph generation](assets/fonts/README.md)
 
 ## Local commit plan
 
-The local `push.sh` previews six English commit messages with a description of
-each file in the plan.
+If you have the local `push.sh` helper, preview its six English commit messages
+and the per-file change descriptions without staging anything:
 
 ```sh
 bash push.sh --preview
 ```
 
-`bash push.sh --commit` creates local commits with the operator's configured Git
-identity. The allowlist covers the listed project files and four gallery images.
-`reports/`, generated build output, temporary files, and the script stay local.
-Review the commits and upload them manually.
+`bash push.sh --commit` requires that nothing is already staged and uses your
+existing Git identity. It stages only changed paths explicitly listed in
+the plan, including the obsolete idle module's deletion. The gallery images are
+already tracked; `reports/`, generated build output, temporary files, and the
+helper itself are not staged. The helper never pushes. Review and upload the
+local commits manually.
