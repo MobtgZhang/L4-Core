@@ -23,7 +23,7 @@ a64_vectors:
     vector a64_fatal
     vector a64_fatal
 .macro save
-    sub sp, sp, #272
+    sub sp, sp, #816
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
@@ -46,6 +46,30 @@ a64_vectors:
     str x9, [sp, #256]
     mrs x9, spsr_el1
     str x9, [sp, #264]
+    mrs x9, tpidr_el0
+    mrs x10, tpidrro_el0
+    stp x9, x10, [sp, #272]
+    mrs x9, fpcr
+    mrs x10, fpsr
+    stp x9, x10, [sp, #288]
+    stp q0, q1, [sp, #304]
+    stp q2, q3, [sp, #336]
+    stp q4, q5, [sp, #368]
+    stp q6, q7, [sp, #400]
+    stp q8, q9, [sp, #432]
+    stp q10, q11, [sp, #464]
+    stp q12, q13, [sp, #496]
+    stp q14, q15, [sp, #528]
+    stp q16, q17, [sp, #560]
+    stp q18, q19, [sp, #592]
+    stp q20, q21, [sp, #624]
+    stp q22, q23, [sp, #656]
+    stp q24, q25, [sp, #688]
+    stp q26, q27, [sp, #720]
+    stp q28, q29, [sp, #752]
+    stp q30, q31, [sp, #784]
+    msr fpcr, xzr
+    msr fpsr, xzr
 .endm
 a64_sync:
     save
@@ -54,7 +78,6 @@ a64_sync:
     mrs x2, esr_el1
     mrs x3, far_el1
     bl a64_dispatch
-    mov sp, x0
     b a64_restore
 a64_irq:
     save
@@ -63,7 +86,6 @@ a64_irq:
     mov x2, #0
     mov x3, #0
     bl a64_dispatch
-    mov sp, x0
     b a64_restore
 a64_fatal:
     mrs x0, esr_el1
@@ -74,8 +96,9 @@ a64_fatal:
     b 1b
 .global a64_switch
 a64_switch:
-    msr ttbr0_el1, x0
     dsb ish
+    msr ttbr0_el1, x0
+    isb
     tlbi vmalle1
     dsb ish
     isb
@@ -94,7 +117,7 @@ a64_sync_executable:
     cmp x0, x1
     b.lo 1b
     dsb ish
-    ic iallu
+    ic ialluis
     dsb ish
     isb
     ret
@@ -119,9 +142,19 @@ a64_level:
     ret
 .global a64_enter
 a64_enter:
-    // x0 = new TTBR0; x1 = saved frame. Clean firmware's data cache before MMU replacement.
-    mov x19, x0
-    mov x20, x1
+    mov sp, x0
+    b a64_restore
+.global a64_boot_user
+a64_boot_user:
+    mov x19, x1
+    mov x1, x2
+    bl a64_install
+    mov sp, x19
+    b a64_restore
+.global a64_install
+a64_install:
+    mov x6, x0
+    mov x7, x1
     mrs x10, clidr_el1
     mov x11, #0
 1:  add x12, x11, x11, lsl #1
@@ -160,10 +193,16 @@ a64_enter:
     isb
     mov x0, #0xff
     msr mair_el1, x0
-    ldr x0, =0x200803510
+    ldr x0, =(0x3510 | (16 << 16) | (0xb5 << 24))
+    mrs x1, id_aa64mmfr0_el1
+    and x1, x1, #7
+    mov x2, #5
+    cmp x1, x2
+    csel x1, x1, x2, lo
+    orr x0, x0, x1, lsl #32
     msr tcr_el1, x0
-    msr ttbr0_el1, x19
-    msr ttbr1_el1, xzr
+    msr ttbr0_el1, x6
+    msr ttbr1_el1, x7
     adr x0, a64_vectors
     msr vbar_el1, x0
     tlbi vmalle1
@@ -178,8 +217,33 @@ a64_enter:
     ic iallu
     dsb sy
     isb
-    mov sp, x20
+    mov x0, #(3 << 20)
+    msr cpacr_el1, x0
+    isb
+    ret
 a64_restore:
+    ldp x9, x10, [sp, #272]
+    msr tpidr_el0, x9
+    msr tpidrro_el0, x10
+    ldp x9, x10, [sp, #288]
+    msr fpcr, x9
+    msr fpsr, x10
+    ldp q0, q1, [sp, #304]
+    ldp q2, q3, [sp, #336]
+    ldp q4, q5, [sp, #368]
+    ldp q6, q7, [sp, #400]
+    ldp q8, q9, [sp, #432]
+    ldp q10, q11, [sp, #464]
+    ldp q12, q13, [sp, #496]
+    ldp q14, q15, [sp, #528]
+    ldp q16, q17, [sp, #560]
+    ldp q18, q19, [sp, #592]
+    ldp q20, q21, [sp, #624]
+    ldp q22, q23, [sp, #656]
+    ldp q24, q25, [sp, #688]
+    ldp q26, q27, [sp, #720]
+    ldp q28, q29, [sp, #752]
+    ldp q30, q31, [sp, #784]
     ldr x9, [sp, #248]
     msr sp_el0, x9
     ldr x9, [sp, #256]
@@ -202,7 +266,7 @@ a64_restore:
     ldp x26, x27, [sp, #208]
     ldp x28, x29, [sp, #224]
     ldr x30, [sp, #240]
-    add sp, sp, #272
+    add sp, sp, #816
     eret
 .section .note.GNU-stack,"",%progbits
 .text

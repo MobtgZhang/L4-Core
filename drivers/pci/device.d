@@ -5,11 +5,18 @@ import arch.io : pciRead, pciWrite;
 
 struct PciDevice
 {
+    enum uint memorySpace = 1U << 1, busMaster = 1U << 2, disableIntx = 1U << 10;
+
     uint functionId;
 
     uint read(uint offset) const @nogc nothrow
     {
         return pciRead(functionId, offset);
+    }
+
+    void write(uint offset, uint value) const @nogc nothrow
+    {
+        pciWrite(functionId, offset, value);
     }
 
     ulong memoryBar(uint index) const @nogc nothrow
@@ -29,10 +36,14 @@ struct PciDevice
         return address;
     }
 
-    void enableDma() const @nogc nothrow
+    uint command() const @nogc nothrow
     {
-        // Write only Command; Status is W1C and must not be echoed back.
-        pciWrite(functionId, 4, (read(4) & 0xffff) | 6);
+        return read(4) & 0xffff;
+    }
+
+    void setCommand(uint value) const @nogc nothrow
+    {
+        pciWrite(functionId, 4, value & 0xffff);
     }
 }
 

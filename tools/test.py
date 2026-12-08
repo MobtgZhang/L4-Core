@@ -13,7 +13,6 @@ out.mkdir(parents=True, exist_ok=True)
 # into the host executable: contract tests operate on local buffers and mocks.
 hardware_sources = {
     'kernel/support.d',
-    'kernel/task/idle.d',
     'runtime/memory.d',
     'drivers/uart/console.d',
     'kernel/smp/bootstrap.d',

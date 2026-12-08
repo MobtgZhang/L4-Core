@@ -3,6 +3,7 @@ import abi.bootinfo;
 import abi.native;
 import kernel.memory.physical;
 import kernel.memory.device : retainDeviceWindow;
+import kernel.memory.direct : activateRamAliases;
 import drivers.uart.console;
 import tests.contracts;
 import tests.storage : storageTest;
@@ -20,6 +21,7 @@ __gshared Vfs rootfs;
 __gshared DeviceManager deviceManager;
 __gshared VgaDisplay display;
 __gshared StorageService storage;
+private __gshared bool ramVerified;
 extern (C) void arch_halt() @nogc nothrow;
 extern (C) void arch_test_exit(uint code) @nogc nothrow;
 import arch.platform : startPlatform, consoleResource;
@@ -78,8 +80,10 @@ extern (C) void kernel_main(BootInfo* info) @nogc nothrow
         panic("contract tests");
     line("CONTRACT TESTS PASS");
     rootfs.initialize();
-    if (info.initrdSize > 8 * 1024 * 1024 || mountTar(rootfs, (cast(const(ubyte)*) info.initrdBase)[0 .. cast(
-                size_t) info.initrdSize]) != Result.ok)
+    auto initrdBytes = initrdAllocationBytes(info);
+    if (!initrdBytes)
+        panic("initrd physical range");
+    if (mountTar(rootfs, (cast(const(ubyte)*) info.initrdBase)[0 .. cast(size_t) info.initrdSize]) != Result.ok)
         panic("initrd USTAR");
     ubyte[128] buffer;
     size_t count;
@@ -87,6 +91,9 @@ extern (C) void kernel_main(BootInfo* info) @nogc nothrow
         panic("initrd motd");
     write(cast(const(char)[]) buffer[0 .. count]);
     line("PASS initrd filesystem mounted");
+    if (physical.add(info.initrdBase, initrdBytes) != Result.ok)
+        panic("initrd physical page reclamation");
+    line("PASS initrd backing reclaimed after VFS import");
     Resource[1] serial = [consoleResource];
     if (deviceManager.register_(1, serial[], null, &deviceWrite, 0) != Result.ok || deviceManager.bind(1, systemDeviceOwner) != Result
             .ok)
@@ -115,6 +122,9 @@ extern (C) void kernel_main(BootInfo* info) @nogc nothrow
         panic("writable RAM mount");
     systemServices.filesystem = &rootfs;
     systemServices.devices = &deviceManager;
+    if (storage.rootPartition.sectors && systemServices.attachRootVolume(storage.interface_(),
+            storage.rootPartition.first, storage.rootPartition.sectors) != Result.ok)
+        panic("attach read-only root partition authority");
     startPlatform(physical, info);
     arch_halt();
 }
@@ -124,4 +134,17 @@ void panic(scope const(char)[] message) @nogc nothrow
     write("PANIC: ");
     line(message);
     arch_halt();
+}
+
+void verifyDirectMap() @nogc nothrow
+{
+    if (ramVerified)
+        return;
+    ulong highest;
+    if (!activateRamAliases(physical, highest))
+        panic("direct RAM map");
+    write("PASS supervisor direct RAM map highest free page=");
+    hex(highest);
+    write("\n");
+    ramVerified = true;
 }

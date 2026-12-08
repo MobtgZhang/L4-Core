@@ -131,6 +131,14 @@ uint managementContracts(Report report) @nogc nothrow
             "FAIL service checked read");
     check(memory.copyIn(address, output[0 .. 4]) == Result.ok && output[0 .. 4] == content[0 .. 4],
             "FAIL denied read preserves offset");
+    check(services.invoke(1, memory, capabilities, Syscall.fileSize, replacement, 0, 0) == content.length
+            && services.invoke(2, memory, capabilities, Syscall.fileSize, replacement, 0, 0) == -cast(long) Result.denied
+            && services.invoke(1, memory, capabilities, Syscall.fileSize, handle, 0, 0) == -cast(long) Result.stale,
+            "FAIL file size ownership");
+    check(services.files.seekEnd(filesystem, 1, replacement, -1) == Result.ok
+            && services.files.seekEnd(filesystem, 1, replacement, long.min) == Result.invalid
+            && services.files.read(filesystem, 1, replacement, output[], count) == Result.ok
+            && count == 1 && output[0] == content[$ - 1], "FAIL seek end and rejected displacement");
     UtsName identity;
     auto identityBytes = (cast(ubyte*) &identity)[0 .. UtsName.sizeof];
     check(services.invoke(1, memory, capabilities, Syscall.uname, address, UtsName.sizeof - 1, 0)

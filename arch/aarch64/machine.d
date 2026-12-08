@@ -4,13 +4,15 @@ import abi.native;
 import kernel.task.execution;
 import kernel.task.image : bootstrapStackTop, loadUserImage;
 import kernel.task.backing : ContextFrames;
-import arch.platform : finishOnKernelStack;
-import arch.target : userBase = bootstrapUserBase;
-import kernel.task.idle : waitForRunnable;
+import arch.target : userBase = bootstrapUserBase, bootstrapRamCeiling;
+import kernel.task.dispatch : userDispatch, userEntryStacks, UserDispatch;
+import arch.aarch64.smp : bootstrap, a64_mpidr;
+import core.atomic : atomicStore;
 import kernel.task.services : systemServices;
 import kernel.memory.virtual_ : MapFlags;
 import arch.aarch64.memory : encodeUserPage, updateUserPage;
 import kernel.memory.physical;
+import kernel.memory.direct : buildDirectMap;
 import kernel.memory.device;
 import kernel.main : panic;
 import drivers.uart.console;
@@ -19,7 +21,8 @@ import core.volatile : volatileLoad, volatileStore;
 extern (C) @nogc nothrow
 {
     void a64_vectors();
-    void a64_enter(ulong root, Frame* frame);
+    void a64_enter(Frame* frame);
+    void a64_install(ulong root, ulong directRoot);
     void a64_switch(ulong root);
     void a64_sync_executable(ulong physical, ulong bytes);
     void a64_timer();
@@ -30,20 +33,26 @@ struct Frame
 {
     ulong[31] x;
     ulong sp, pc, status;
+    ulong tls, tlsReadOnly, fpcr, fpsr;
+    ulong[64] vectorRegisters;
 }
+
+static assert(Frame.sizeof == 816);
 
 struct UserTask
 {
     ulong root;
-    Frame* frame;
+    Frame frame;
     uint syscalls, ticks;
 }
 
 __gshared UserTask[Execution.taskLimit] tasks;
-__gshared uint current, preemptions;
+__gshared uint preemptions;
 __gshared bool isolationPassed;
 __gshared Execution execution;
-private __gshared ulong kernelRoot;
+private __gshared ulong kernelRoot, ramRoot;
+private __gshared ubyte[UserDispatch.cpuLimit] gicTargets;
+private enum uint userKickInterrupt = 1;
 // Stage-1 descriptors with 4 KiB granules. MAIR index 0 is normal WB RAM;
 // index 1 is device nGnRnE. PXN and UXN independently control execute access.
 private enum ulong blockDescriptor = 1;
@@ -58,7 +67,7 @@ private enum ulong userExecuteNever = 1UL << 54;
 private ulong page(ref PhysicalAllocator allocator, ref ContextFrames backing, ulong pages = 1)
 {
     ulong address;
-    backing.allocate(allocator, pages, 0x80000000, address);
+    backing.allocate(allocator, pages, bootstrapRamCeiling, address);
     return address;
 }
 
@@ -107,34 +116,47 @@ private Result makeTask(ref PhysicalAllocator allocator, uint index)
     auto backing = &execution.backing[index];
     ulong leaf;
     auto top = makeAddressSpace(allocator, *backing, leaf);
-    auto stack = top ? page(allocator, *backing, 4) : 0;
-    if (!stack)
+    if (!top)
         return Result.exhausted;
     auto memory = &execution.memory[index];
-    memory.initialize(&allocator, &updateUserPage, top, leaf, userBase + 0x10000, 0x80000000);
+    memory.initialize(&allocator, &updateUserPage, top, leaf, userBase + 0x10000, bootstrapRamCeiling);
     ulong entry;
     auto result = loadUserImage(allocator, *memory, &encodeUserPage, entry, &a64_sync_executable);
     if (result != Result.ok)
         return result;
-    auto frame = cast(Frame*)(stack + 16384 - Frame.sizeof);
+    tasks[index] = UserTask.init;
+    tasks[index].root = top;
+    auto frame = &tasks[index].frame;
     *frame = Frame.init;
     frame.pc = entry;
     frame.sp = userBase + bootstrapStackTop;
     frame.x[19] = index + 1;
-    tasks[index] = UserTask(top, frame, 0, 0);
     return Result.ok;
 }
 
-private void timer()
+private void timer(uint cpuIndex)
 {
     auto distributor = cast(uint*) 0x08000000;
     auto cpu = cast(uint*) 0x08010000;
+    gicTargets[cpuIndex] = volatileLoad(cast(ubyte*) distributor + 0x800);
+    volatileStore(cast(ubyte*) distributor + 0x400 + userKickInterrupt, cast(ubyte) 0x70);
     volatileStore(cast(ubyte*) distributor + 0x400 + 30, cast(ubyte) 0x80);
     volatileStore(distributor + 0x100 / 4, 1U << 30);
-    volatileStore(distributor, 1U);
+    if (!cpuIndex)
+        volatileStore(distributor, 1U);
     volatileStore(cpu + 4 / 4, 0xffU);
     volatileStore(cpu, 1U);
     a64_timer();
+}
+
+bool kickUserCpu(uint cpu)
+{
+    uint target = gicTargets[cpu];
+    if (!target || (target & (target - 1)))
+        return false;
+    auto distributor = cast(uint*) 0x08000000;
+    volatileStore(distributor + 0xf00 / 4, (target << 16) | userKickInterrupt);
+    return true;
 }
 
 void runUsers(ref PhysicalAllocator allocator, BootInfo* info)
@@ -143,6 +165,8 @@ void runUsers(ref PhysicalAllocator allocator, BootInfo* info)
         panic("initial task policy");
     if (a64_level() != 4)
         panic("AArch64 expects firmware EL1");
+    if (buildDirectMap(allocator, info, ramRoot) != Result.ok)
+        panic("build supervisor direct RAM map");
     ContextFrames kernelBacking;
     ulong unusedLeaf;
     kernelRoot = makeAddressSpace(allocator, kernelBacking, unusedLeaf);
@@ -151,33 +175,56 @@ void runUsers(ref PhysicalAllocator allocator, BootInfo* info)
     execution.beginResourceAccounting(allocator);
     if (makeTask(allocator, 0) != Result.ok || makeTask(allocator, 1) != Result.ok)
         panic("bootstrap user task creation");
-    timer();
+    timer(0);
+    userDispatch.initialize(execution, bootstrap.manager.count);
+    auto frame = entryFrame(0);
+    activate(0, 0, frame);
     line("PASS AArch64 page tables, EL0 contexts and GICv2 timer prepared");
-    a64_enter(tasks[0].root, tasks[0].frame);
+    atomicStore(userDispatch.ready, true);
+    a64_boot_user(tasks[0].root, frame, ramRoot);
 }
 
-private Frame* schedule(Frame* saved)
+extern (C) void a64_boot_user(ulong root, Frame* frame, ulong directRoot) @nogc nothrow;
+
+private Frame* entryFrame(uint cpu)
 {
-    execution.reapInactive(current);
-    tasks[current].frame = saved;
-    uint next = execution.next(current);
-    if (next == uint.max)
-        next = waitForRunnable(execution, current);
-    if (next == uint.max)
-    {
-        finishOnKernelStack();
-        panic("kernel finish returned");
-    }
-    current = next;
+    auto stack = userEntryStacks[cpu][];
+    return cast(Frame*)(stack.ptr + stack.length) - 1;
+}
+
+private void activate(uint cpu, uint next, Frame* frame)
+{
+    userDispatch.claim(execution, cpu, next);
+    *frame = tasks[next].frame;
     Completion completion;
-    if (execution.resume(current, completion))
+    if (execution.resume(next, completion))
     {
-        tasks[current].frame.x[0] = completion.result;
-        tasks[current].frame.x[1] = completion.word;
-        tasks[current].frame.x[2] = completion.replyToken;
+        frame.x[0] = completion.result;
+        frame.x[1] = completion.word;
+        frame.x[2] = completion.replyToken;
     }
-    a64_switch(tasks[current].root);
-    return tasks[current].frame;
+}
+
+void runSecondaryUsers(uint cpu)
+{
+    a64_install(kernelRoot, ramRoot);
+    timer(cpu);
+    userDispatch.lock.lock();
+    uint next = cpu == 1 ? 1 : userDispatch.select(execution, cpu, UserDispatch.noTask);
+    auto frame = entryFrame(cpu);
+    activate(cpu, next, frame);
+    a64_switch(tasks[next].root);
+    userDispatch.lock.unlock();
+    a64_enter(frame);
+    panic("secondary user entry returned");
+}
+
+private void schedule(uint cpu, uint previous, Frame* saved)
+{
+    tasks[previous].frame = *saved;
+    uint next = userDispatch.select(execution, cpu, previous);
+    activate(cpu, next, saved);
+    a64_switch(tasks[next].root);
 }
 
 extern (C) void kernel_users_finished()
@@ -192,7 +239,8 @@ extern (C) void kernel_users_finished()
         panic("user memory and file exit reclamation");
     line("PASS user anonymous memory and file handles reclaimed on exit");
     line("PASS user image and stack frames reclaimed on exit");
-    line("PASS task page tables and kernel stacks reclaimed on exit");
+    line("PASS task page tables reclaimed on exit");
+    userDispatch.report(bootstrap.manager.count);
     line("PASS capability-checked cross-address-space IPC call/reply and timeout");
     line("PASS EL0 syscalls from both address spaces");
     write("PASS timer preemption switches=");
@@ -202,24 +250,40 @@ extern (C) void kernel_users_finished()
     arch_test_exit(0x10);
 }
 
-extern (C) Frame* a64_dispatch(Frame* frame, ulong irq, ulong esr, ulong address)
+extern (C) void a64_dispatch(Frame* frame, ulong irq, ulong esr, ulong address)
 {
+    uint cpuIndex = bootstrap.manager.logicalId(a64_mpidr());
+    if (cpuIndex == uint.max)
+        panic("unregistered EL0 CPU");
+    a64_switch(kernelRoot);
+    auto cpu = cast(uint*) 0x08010000;
+    uint acknowledged = irq ? volatileLoad(cpu + 0xc / 4) : 1023;
+    uint interrupt = acknowledged & 1023;
+    userDispatch.enterKernel(cpuIndex, interrupt == userKickInterrupt);
+    userDispatch.lock.lock();
+    scope (exit) userDispatch.lock.unlock();
+    uint current = userDispatch.depart(execution, cpuIndex);
+    scope (exit) schedule(cpuIndex, current, frame);
     if (irq)
     {
-        auto cpu = cast(uint*) 0x08010000;
-        uint acknowledged = volatileLoad(cpu + 0xc / 4);
-        if ((acknowledged & 1023) == 1023)
-            return frame;
-        if ((acknowledged & 1023) != 30)
+        if (interrupt == 1023)
+            return;
+        if (interrupt == userKickInterrupt)
+        {
+            volatileStore(cpu + 0x10 / 4, acknowledged);
+            return;
+        }
+        if (interrupt != 30)
             panic("unexpected GIC interrupt");
         a64_timer();
         volatileStore(cpu + 0x10 / 4, acknowledged);
         ++tasks[current].ticks;
-        execution.tick();
         if (execution.hasPeer(current))
             ++preemptions;
-        return schedule(frame);
+        return;
     }
+    if (!execution.alive(current))
+        return;
     ulong exceptionClass = esr >> 26;
     if (exceptionClass == 0x24 || exceptionClass == 0x20)
     {
@@ -229,10 +293,8 @@ extern (C) Frame* a64_dispatch(Frame* frame, ulong irq, ulong esr, ulong address
         if ((esr & 0x3c) == 4)
         {
             auto result = execution.handleUserFault(current, address, access);
-            if (result == Result.ok)
-                return frame;
-            if (result == Result.wouldBlock)
-                return schedule(frame);
+            if (result == Result.ok || result == Result.wouldBlock)
+                return;
         }
         if (address == 0x48000000 && (esr & 64) && current == 0)
         {
@@ -242,7 +304,7 @@ extern (C) Frame* a64_dispatch(Frame* frame, ulong irq, ulong esr, ulong address
         else
             line("User task terminated: invalid memory access");
         execution.stopFault(current);
-        return schedule(frame);
+        return;
     }
     if ((esr >> 26) != 0x15)
     {
@@ -253,11 +315,10 @@ extern (C) Frame* a64_dispatch(Frame* frame, ulong irq, ulong esr, ulong address
         write("\n");
         line("PASS user CPU exception contained to its task");
         execution.stopFault(current);
-        return schedule(frame);
+        return;
     }
     ++tasks[current].syscalls;
-    execution.invoke(current, frame.x[8], frame.x[0], frame.x[1], frame.x[2]);
-    return schedule(frame);
+    execution.invoke(current, cpuIndex, frame.x[8], frame.x[0], frame.x[1], frame.x[2]);
 }
 
 extern (C) void a64_exception(ulong esr, ulong pc, ulong address)

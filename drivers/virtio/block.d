@@ -2,6 +2,9 @@ module drivers.virtio.block;
 
 import abi.native;
 import arch.clock : readCounter, counterFrequency;
+import arch.target : bootstrapRamCeiling;
+version (X86_64)
+    import arch.target : bootstrapUserBase, userAddressLimit;
 import drivers.block.device;
 import drivers.pci.device;
 import drivers.virtio.queue : Descriptor, UsedElement;
@@ -21,8 +24,8 @@ private struct RequestHeader
  *
  * One request may be in flight. Queue 0 uses a header, one 512-byte data buffer
  * and a status byte. PCI discovery/firmware BAR assignment happens before the
- * kernel replaces firmware mappings. Interrupts are disabled for this polled
- * bootstrap transport. Device-managed buffers remain reserved on an IO timeout.
+ * kernel replaces firmware mappings. Bootstrap polls the queue before optional
+ * MSI-X setup. Device-managed buffers remain reserved on an IO timeout.
  */
 struct VirtioBlock
 {
@@ -37,6 +40,7 @@ struct VirtioBlock
         configurationGeneration = 21,
         queueSelect = 22,
         queueSize = 24,
+        queueVector = 26,
         queueEnable = 28,
         queueNotifyOffset = 30,
         queueDescriptors = 32,
@@ -67,6 +71,13 @@ struct VirtioBlock
     ushort submitted, consumed;
     bool readOnly, flushSupported, failed;
     private bool deviceStarted;
+    private uint originalCommand;
+    version (X86_64)
+    {
+        private uint msixCapability;
+        private uint* msixEntry;
+        private ushort usedAtArm;
+    }
     uint lastDeviceLength;
     ubyte lastDeviceStatus;
     ushort lastUsedIndex;
@@ -103,6 +114,9 @@ struct VirtioBlock
                 return Result.invalid;
             visited[capability] = true;
             uint header = device.read(capability);
+            version (X86_64)
+                if ((header & 0xff) == 0x11 && capability <= 0xf4)
+                    msixCapability = capability;
             if ((header & 0xff) == 9 && ((header >> 16) & 0xff) >= 16)
             {
                 if (capability > 0xf0)
@@ -124,12 +138,14 @@ struct VirtioBlock
                     return Result.invalid;
                 if (kind == 1)
                 {
+                    if (common !is null)
+                        return Result.invalid;
                     common = cast(ubyte*)(base + offset);
                     commonBytes = length;
                 }
                 if (kind == 2)
                 {
-                    if (((header >> 16) & 0xff) < 20 || capability > 0xec)
+                    if (notificationBase || ((header >> 16) & 0xff) < 20 || capability > 0xec)
                         return Result.invalid;
                     notificationBase = base + offset;
                     notifyBytes = length;
@@ -137,6 +153,8 @@ struct VirtioBlock
                 }
                 if (kind == 4)
                 {
+                    if (configuration)
+                        return Result.invalid;
                     configuration = base + offset;
                     configBytes = length;
                 }
@@ -148,8 +166,10 @@ struct VirtioBlock
                 || (cast(ulong) common & 7) || (notificationBase & 1) || (configuration & 3))
             return Result.unsupported;
         initializationPhase = "device reset";
+        originalCommand = device.command();
+        auto pollingCommand = (originalCommand | PciDevice.memorySpace | PciDevice.disableIntx) & ~PciDevice.busMaster;
+        device.setCommand(pollingCommand);
         deviceStarted = true;
-        device.enableDma();
         store!ubyte(Register.deviceStatus, 0);
         uint resetPoll;
         while (load!ubyte(Register.deviceStatus) != 0)
@@ -203,9 +223,9 @@ struct VirtioBlock
 
         initializationPhase = "queue backing";
         ulong queueMemory, requestMemory;
-        if (allocator.allocate(2, queueMemory) != Result.ok)
+        if (allocator.allocate(2, queueMemory, 4096, bootstrapRamCeiling) != Result.ok)
             return Result.exhausted;
-        if (allocator.allocate(1, requestMemory) != Result.ok)
+        if (allocator.allocate(1, requestMemory, 4096, bootstrapRamCeiling) != Result.ok)
         {
             allocator.release(queueMemory, 2);
             return Result.exhausted;
@@ -223,6 +243,8 @@ struct VirtioBlock
         store!ulong(Register.queueDriver, cast(ulong) available);
         store!ulong(Register.queueDevice, cast(ulong) used);
         store!ushort(Register.queueEnable, 1);
+        atomicFence!(MemoryOrder.seq)();
+        device.setCommand(pollingCommand | PciDevice.busMaster);
         store!ubyte(Register.deviceStatus, acknowledged | driverPresent | featuresAccepted | driverReady);
         return Result.ok;
     }
@@ -236,6 +258,64 @@ struct VirtioBlock
         return Result.ok;
     }
 
+    version (X86_64)
+    {
+        Result configureQueueInterrupt(uint apicId, uint vector) @nogc nothrow
+        {
+            if (msixEntry !is null || submitted != consumed)
+                return Result.busy;
+            if (!msixCapability || apicId >= 255 || vector < 32 || vector >= 255)
+                return Result.unsupported;
+            auto device = PciDevice(pciFunction);
+            uint table = device.read(msixCapability + 4);
+            ulong base = device.memoryBar(table & 7);
+            ulong offset = table & ~7U;
+            if (!base || base > ulong.max - offset || base + offset > userAddressLimit - 16)
+                return Result.unsupported;
+            ulong address = base + offset;
+            if (address < bootstrapUserBase + (1UL << 30) && address + 16 > bootstrapUserBase)
+                return Result.unsupported;
+            auto result = retainDeviceWindow(address, 16);
+            if (result != Result.ok)
+                return result;
+            uint control = device.read(msixCapability);
+            enum uint enabled = 1U << 31, functionMask = 1U << 30;
+            device.write(msixCapability, control | enabled | functionMask);
+            auto entry = cast(uint*) address;
+            volatileStore(entry + 3, 1U);
+            volatileStore(entry, 0xfee0_0000U | (apicId << 12));
+            volatileStore(entry + 1, 0U);
+            volatileStore(entry + 2, vector);
+            cast(void) volatileLoad(entry + 3);
+            store!ushort(Register.queueSelect, 0);
+            store!ushort(Register.queueVector, 0);
+            if (load!ushort(Register.queueVector) != 0)
+            {
+                device.write(msixCapability, control);
+                return Result.unsupported;
+            }
+            device.write(msixCapability, (control | enabled) & ~functionMask);
+            msixEntry = entry;
+            return Result.ok;
+        }
+
+        void setQueueInterrupt(bool enable) @nogc nothrow
+        {
+            if (enable)
+                usedAtArm = volatileLoad(used + 1);
+            volatileStore(available, cast(ushort)(enable ? 0 : 1));
+            atomicFence!(MemoryOrder.seq)();
+            volatileStore(msixEntry + 3, enable ? 0U : 1U);
+            cast(void) volatileLoad(msixEntry + 3);
+        }
+
+        bool hasQueueInterrupt() @nogc nothrow
+        {
+            return msixEntry !is null && volatileLoad(msixEntry + 3) == 0
+                && volatileLoad(used + 1) != usedAtArm;
+        }
+    }
+
     Result reset(ref PhysicalAllocator allocator) @nogc nothrow
     {
         if (deviceStarted)
@@ -245,6 +325,10 @@ struct VirtioBlock
             while (load!ubyte(Register.deviceStatus) != 0)
                 if (++resetPoll == 100_000)
                     return Result.io;
+            auto device = PciDevice(pciFunction);
+            device.setCommand(originalCommand & ~PciDevice.busMaster);
+            if (device.command() & PciDevice.busMaster)
+                return Result.io;
             deviceStarted = false;
         }
         if (request !is null)

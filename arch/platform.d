@@ -18,6 +18,7 @@ version (X86_64)
 {
     import arch.x86_64.machine;
     import arch.x86_64.smp;
+    public import arch.x86_64.smp : kickUserCpu;
 
     enum consoleResource = Resource(ResourceKind.port, 0x3f8, 8);
 }
@@ -25,6 +26,7 @@ else version (RISCV64)
 {
     import arch.riscv64.machine;
     import arch.riscv64.smp;
+    public import arch.riscv64.smp : kickUserCpu;
 
     enum consoleResource = Resource(ResourceKind.mmio, 0x10000000, 256);
 }
@@ -32,6 +34,7 @@ else version (AArch64)
 {
     import arch.aarch64.machine;
     import arch.aarch64.smp;
+    public import arch.aarch64.machine : kickUserCpu;
 
     enum consoleResource = Resource(ResourceKind.mmio, 0x09000000, 4096);
 }
@@ -39,6 +42,7 @@ else version (LoongArch64)
 {
     import arch.loongarch64.machine;
     import arch.loongarch64.smp;
+    public import arch.loongarch64.smp : kickUserCpu;
 
     enum consoleResource = Resource(ResourceKind.mmio, 0x1fe001e0, 8);
 }

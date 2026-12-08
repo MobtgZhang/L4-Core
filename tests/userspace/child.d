@@ -10,12 +10,9 @@ private __gshared ulong imageBss;
 private bool delegatedFault() @nogc nothrow
 {
     Reply offered;
-    foreach (attempt; 0 .. 64)
-    {
+    do
         offered = invoke(Syscall.capTake);
-        if (offered.result != -cast(long) Result.wouldBlock)
-            break;
-    }
+    while (offered.result == -cast(long) Result.wouldBlock);
     if (offered.result != 0 || !offered.word
             || invoke(Syscall.capTake, 1).result != -cast(long) Result.invalid
             || invoke(Syscall.capTake).result != -cast(long) Result.wouldBlock
@@ -27,8 +24,9 @@ private bool delegatedFault() @nogc nothrow
     auto address = reserve(1);
     if (address <= 0 || open("/etc/motd") <= 0)
         return false;
-    volatileStore(cast(ubyte*) address, 42);
-    return invoke(Syscall.ipcReceive, derived.result).result == -cast(long) Result.stale
+    volatileStore(cast(ubyte*) address + 4095, 42);
+    return volatileLoad(cast(ubyte*) address) == 0x5a
+        && invoke(Syscall.ipcReceive, derived.result).result == -cast(long) Result.stale
         && invoke(Syscall.ipcReceive, offered.word).result == -cast(long) Result.stale;
 }
 

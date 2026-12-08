@@ -9,6 +9,7 @@ version (X86_64)
     enum ulong userAddressLimit = 1UL << 47;
     enum ulong isolationProbe = 0x02000000;
     enum ulong bootstrapUserBase = 0x40000000;
+    enum ulong bootstrapRamCeiling = 0x40000000;
 }
 else version (AArch64)
 {
@@ -18,6 +19,7 @@ else version (AArch64)
     enum ulong userAddressLimit = 1UL << 38;
     enum ulong isolationProbe = 0x48000000;
     enum ulong bootstrapUserBase = 0x100000000;
+    enum ulong bootstrapRamCeiling = 0x80000000;
 }
 else version (RISCV64)
 {
@@ -27,6 +29,7 @@ else version (RISCV64)
     enum ulong userAddressLimit = 1UL << 47;
     enum ulong isolationProbe = 0x88000000;
     enum ulong bootstrapUserBase = 0x100000000;
+    enum ulong bootstrapRamCeiling = 0xc0000000;
 }
 else version (LoongArch64)
 {
@@ -36,6 +39,7 @@ else version (LoongArch64)
     enum ulong userAddressLimit = 1UL << 47;
     enum ulong isolationProbe = 0x02000000;
     enum ulong bootstrapUserBase = 0x40000000;
+    enum ulong bootstrapRamCeiling = ulong.max;
 }
 else
     static assert(false, "Unsupported CPU");

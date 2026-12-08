@@ -16,9 +16,9 @@ struct Endpoint
     uint receiver;
     uint[32] senders;
     uint count;
-    ulong sequence;
+    uint channel = 1;
 
-    private bool runnable(ref Scheduler scheduler, uint id) @nogc nothrow
+    private static bool runnable(ref Scheduler scheduler, uint id) @nogc nothrow
     {
         return id != 0 && id < scheduler.threads.length
             && (scheduler.threads[id].state == ThreadState.running
@@ -40,7 +40,7 @@ struct Endpoint
         if (sender.waitingReply != 0 || (isCall && sender.replyToken != 0))
             return Result.busy;
         // Retire the token namespace instead of reusing a generation after wrap.
-        if (isCall && sequence == uint.max)
+        if (isCall && scheduler.replySequence == uint.max)
             return Result.exhausted;
 
         sender.message = message;
@@ -48,7 +48,10 @@ struct Endpoint
         sender.deadline = deadline;
         sender.callPending = isCall;
         if (isCall)
-            sender.waitingReply = (++sequence << 32) | senderId;
+        {
+            sender.waitingReply = (cast(ulong) ++scheduler.replySequence << 32) | senderId;
+            sender.replyChannel = channel;
+        }
 
         if (receiver != 0)
         {
@@ -128,7 +131,7 @@ struct Endpoint
         return Result.wouldBlock;
     }
 
-    Result reply(ref Scheduler scheduler, uint serverId, ulong token,
+    static Result reply(ref Scheduler scheduler, uint serverId, ulong token,
             ref const Message message) @nogc nothrow
     {
         uint callerId = cast(uint) token;
@@ -147,6 +150,7 @@ struct Endpoint
         caller.peer = serverId;
         caller.waitingReply = 0;
         caller.replyOwner = 0;
+        caller.replyChannel = 0;
         caller.callPending = false;
         caller.deadline = 0;
         caller.completion = Result.ok;
@@ -162,7 +166,7 @@ struct Endpoint
         --count;
     }
 
-    private void wakeCancelled(ref Scheduler scheduler, uint id) @nogc nothrow
+    private static void wakeCancelled(ref Scheduler scheduler, uint id) @nogc nothrow
     {
         auto thread = &scheduler.threads[id];
         if (thread.replyOwner != 0
@@ -171,6 +175,7 @@ struct Endpoint
 
         thread.waitingReply = 0;
         thread.replyOwner = 0;
+        thread.replyChannel = 0;
         thread.callPending = false;
         thread.deadline = 0;
         thread.completion = Result.cancelled;
@@ -201,7 +206,7 @@ struct Endpoint
         for (uint id = 1; id < scheduler.threads.length; ++id)
         {
             auto thread = &scheduler.threads[id];
-            if (thread.state == ThreadState.replying && thread.deadline != 0
+            if (thread.state == ThreadState.replying && thread.replyChannel == channel && thread.deadline != 0
                     && thread.deadline <= now)
                 wakeCancelled(scheduler, id);
         }
@@ -232,7 +237,22 @@ struct Endpoint
                 && scheduler.threads[thread.replyOwner].replyToken == thread.waitingReply)
             scheduler.threads[thread.replyOwner].replyToken = 0;
         thread.waitingReply = 0;
+        thread.replyOwner = 0;
+        thread.replyChannel = 0;
         thread.replyToken = 0;
         thread.callPending = false;
+    }
+
+    void close(ref Scheduler scheduler) @nogc nothrow
+    {
+        foreach (sender; senders[0 .. count])
+            wakeCancelled(scheduler, sender);
+        if (receiver)
+            wakeCancelled(scheduler, receiver);
+        foreach (uint id; 1 .. scheduler.threads.length)
+            if (scheduler.threads[id].state == ThreadState.replying
+                    && scheduler.threads[id].replyChannel == channel)
+                wakeCancelled(scheduler, id);
+        receiver = count = 0;
     }
 }

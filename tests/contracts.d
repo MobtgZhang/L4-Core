@@ -1,5 +1,6 @@
 module tests.contracts;
 import abi.native;
+import abi.bootinfo;
 import kernel.memory.physical;
 import kernel.memory.virtual_;
 import kernel.capability.space;
@@ -61,6 +62,11 @@ uint contracts(Report report) @nogc nothrow
     check(allocator.release(b, 4) == Result.ok && allocator.available == 1024 && allocator.count == 1, "FAIL pmm coalesce");
     check(allocator.allocate(0, a) == Result.invalid, "FAIL pmm zero");
     check(allocator.allocate(1, a, 4096, 0x80000) == Result.exhausted, "FAIL pmm ceiling");
+    check(allocator.allocate(2, a, 0x10000, 0x123000, 0x111000) == Result.ok && a == 0x120000,
+        "FAIL pmm aligned allocation above floor");
+    check(allocator.allocate(2, b, 4096, 0x123000, 0x122000) == Result.exhausted,
+        "FAIL pmm allocation crosses ceiling from floor");
+    check(allocator.release(a, 2) == Result.ok, "FAIL pmm release above floor");
     check(allocator.add(ulong.max - 100, 4096) == Result.invalid, "FAIL pmm overflow");
     // Deterministic fragmentation and restoration exercises bookkeeping under reuse.
     ulong[64] frames;
@@ -72,6 +78,26 @@ uint contracts(Report report) @nogc nothrow
         check(allocator.release(frames[i], 1) == Result.ok, "FAIL pmm stress odd");
     check(allocator.available == 1024 && allocator.count == 1, "FAIL pmm stress restore");
     report("PASS physical memory contracts");
+
+    MemoryRegion[1] map = [MemoryRegion(0x100000, 0x4000, MemoryKind.loaderData, 0, 0)];
+    BootInfo info;
+    info.magic = bootMagic;
+    info.version_ = bootVersion;
+    info.size = BootInfo.sizeof;
+    info.arch = architecture;
+    info.memoryMap = cast(ulong) map.ptr;
+    info.memoryCount = map.length;
+    info.memoryStride = MemoryRegion.sizeof;
+    info.initrdBase = 0x101000;
+    info.initrdSize = 4097;
+    info.reservedBase = 0x103000;
+    info.reservedSize = 4096;
+    check(initrdAllocationBytes(&info) == 8192, "FAIL initrd page range validation");
+    info.initrdSize = 8193;
+    check(!initrdAllocationBytes(&info), "FAIL initrd overlaps handoff arena");
+    info.initrdSize = 4097;
+    map[0].kind = MemoryKind.conventional;
+    check(!initrdAllocationBytes(&info), "FAIL initrd requires loader-owned range");
 
     AddressSpace vm;
     check(vm.map(0x4000, 0x100000, 2, MapFlags.read | MapFlags.user) == Result.ok, "FAIL vm map");

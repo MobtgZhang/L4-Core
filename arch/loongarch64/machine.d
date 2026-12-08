@@ -4,22 +4,26 @@ import abi.native;
 import kernel.task.execution;
 import kernel.task.image : bootstrapStackTop, loadUserImage;
 import kernel.task.backing : ContextFrames;
-import arch.platform : finishOnKernelStack;
-import arch.target : userBase = bootstrapUserBase;
-import kernel.task.idle : waitForRunnable;
+import arch.target : userBase = bootstrapUserBase, bootstrapRamCeiling;
+import kernel.task.dispatch : userDispatch, userEntryStacks, UserDispatch;
+import arch.loongarch64.smp : bootstrap, la_cpu_id;
+import core.atomic : atomicStore;
 import kernel.task.services : systemServices;
 import kernel.memory.virtual_ : MapFlags;
 import arch.loongarch64.memory : encodeUserPage, updateUserPage;
 import kernel.memory.physical;
+import kernel.memory.direct : buildDirectMap;
 import kernel.main : panic;
 import drivers.uart.console;
 
 extern (C) @nogc nothrow
 {
-    void la_enter(ulong root, Frame* frame);
+    void la_enter(Frame* frame);
+    void la_install(ulong root);
     void la_switch(ulong root);
     void la_timer(ulong period);
     void la_ack_timer();
+    void la_ack_user_kick();
     ulong la_frequency();
     void arch_test_exit(uint code);
 }
@@ -32,12 +36,12 @@ struct Frame
 struct UserTask
 {
     ulong root;
-    Frame* frame;
+    Frame frame;
     uint syscalls, ticks;
 }
 
 __gshared UserTask[Execution.taskLimit] tasks;
-__gshared uint current, preemptions;
+__gshared uint preemptions;
 __gshared bool isolationPassed;
 __gshared Execution execution;
 private __gshared ulong kernelRoot;
@@ -52,7 +56,7 @@ private enum ulong isolationProbe = 0x02000000UL;
 private ulong page(ref PhysicalAllocator allocator, ref ContextFrames backing, ulong count = 1)
 {
     ulong address;
-    backing.allocate(allocator, count, ulong.max, address);
+    backing.allocate(allocator, count, bootstrapRamCeiling, address);
     return address;
 }
 
@@ -62,9 +66,8 @@ private Result makeTask(ref PhysicalAllocator allocator, uint index)
     auto backing = &execution.backing[index];
     ulong root = page(allocator, *backing), pud = page(allocator, *backing);
     ulong pmd = page(allocator, *backing), leaf = page(allocator, *backing);
-    ulong stack = page(allocator, *backing, 4);
     ulong kernelPmd = page(allocator, *backing), kernelLeaf = page(allocator, *backing);
-    if (!root || !pud || !pmd || !leaf || !stack || !kernelPmd || !kernelLeaf)
+    if (!root || !pud || !pmd || !leaf || !kernelPmd || !kernelLeaf)
         return Result.exhausted;
     ulong pgdIndex = (userBase >> 39) & 511;
     ulong pudIndex = (userBase >> 30) & 511;
@@ -82,18 +85,19 @@ private Result makeTask(ref PhysicalAllocator allocator, uint index)
     (cast(ulong*) kernelPmd)[kernelPmdIndex] = kernelLeaf;
     (cast(ulong*) kernelLeaf)[kernelPteIndex] = isolationProbe | valid | dirty | coherentMemory;
     auto memory = &execution.memory[index];
-    memory.initialize(&allocator, &updateUserPage, root, leaf, userBase + 0x10000, ulong.max);
+    memory.initialize(&allocator, &updateUserPage, root, leaf, userBase + 0x10000, bootstrapRamCeiling);
     ulong entry;
     auto result = loadUserImage(allocator, *memory, &encodeUserPage, entry);
     if (result != Result.ok)
         return result;
-    auto frame = cast(Frame*)(stack + 16384 - Frame.sizeof);
+    tasks[index] = UserTask.init;
+    tasks[index].root = root;
+    auto frame = &tasks[index].frame;
     *frame = Frame.init;
     frame.pc = entry;
     frame.status = 7;
     frame.x[3] = userBase + bootstrapStackTop;
     frame.x[23] = index + 1;
-    tasks[index] = UserTask(root, frame, 0, 0);
     return Result.ok;
 }
 
@@ -101,6 +105,9 @@ void runUsers(ref PhysicalAllocator allocator, BootInfo* info)
 {
     if (execution.initialize(&systemServices, &makeTask) != Result.ok)
         panic("initial task policy");
+    ulong unusedDirectRoot;
+    if (buildDirectMap(allocator, info, unusedDirectRoot) != Result.ok)
+        panic("validate supervisor direct RAM map");
     ContextFrames kernelBacking;
     kernelRoot = page(allocator, kernelBacking);
     if (!kernelRoot)
@@ -108,33 +115,55 @@ void runUsers(ref PhysicalAllocator allocator, BootInfo* info)
     execution.beginResourceAccounting(allocator);
     if (makeTask(allocator, 0) != Result.ok || makeTask(allocator, 1) != Result.ok)
         panic("bootstrap user task creation");
-    la_timer((la_frequency() / 100) & ~3UL);
+    userDispatch.initialize(execution, bootstrap.manager.count);
+    auto frame = entryFrame(0);
+    activate(0, 0, frame);
     line("PASS LoongArch page tables, PLV3 contexts and timer prepared");
-    la_enter(tasks[0].root, tasks[0].frame);
+    la_install(tasks[0].root);
+    la_timer((la_frequency() / 100) & ~3UL);
+    atomicStore(userDispatch.ready, true);
+    la_enter(frame);
 }
 
-private Frame* schedule(Frame* saved)
+private Frame* entryFrame(uint cpu)
 {
-    execution.reapInactive(current);
-    tasks[current].frame = saved;
-    uint next = execution.next(current);
-    if (next == uint.max)
-        next = waitForRunnable(execution, current);
-    if (next == uint.max)
-    {
-        finishOnKernelStack();
-        panic("kernel finish returned");
-    }
-    current = next;
+    auto stack = userEntryStacks[cpu][];
+    return cast(Frame*)(stack.ptr + stack.length) - 1;
+}
+
+private void activate(uint cpu, uint next, Frame* frame)
+{
+    userDispatch.claim(execution, cpu, next);
+    *frame = tasks[next].frame;
     Completion completion;
-    if (execution.resume(current, completion))
+    if (execution.resume(next, completion))
     {
-        tasks[current].frame.x[4] = completion.result;
-        tasks[current].frame.x[5] = completion.word;
-        tasks[current].frame.x[6] = completion.replyToken;
+        frame.x[4] = completion.result;
+        frame.x[5] = completion.word;
+        frame.x[6] = completion.replyToken;
     }
-    la_switch(tasks[current].root);
-    return tasks[current].frame;
+}
+
+void runSecondaryUsers(uint cpu)
+{
+    la_install(kernelRoot);
+    la_timer((la_frequency() / 100) & ~3UL);
+    userDispatch.lock.lock();
+    uint next = cpu == 1 ? 1 : userDispatch.select(execution, cpu, UserDispatch.noTask);
+    auto frame = entryFrame(cpu);
+    activate(cpu, next, frame);
+    la_switch(tasks[next].root);
+    userDispatch.lock.unlock();
+    la_enter(frame);
+    panic("secondary user entry returned");
+}
+
+private void schedule(uint cpu, uint previous, Frame* saved)
+{
+    tasks[previous].frame = *saved;
+    uint next = userDispatch.select(execution, cpu, previous);
+    activate(cpu, next, saved);
+    la_switch(tasks[next].root);
 }
 
 extern (C) void kernel_users_finished()
@@ -149,7 +178,8 @@ extern (C) void kernel_users_finished()
         panic("user memory and file exit reclamation");
     line("PASS user anonymous memory and file handles reclaimed on exit");
     line("PASS user image and stack frames reclaimed on exit");
-    line("PASS task page tables and kernel stacks reclaimed on exit");
+    line("PASS task page tables reclaimed on exit");
+    userDispatch.report(bootstrap.manager.count);
     line("PASS capability-checked cross-address-space IPC call/reply and timeout");
     line("PASS PLV3 syscalls from both address spaces");
     write("PASS timer preemption switches=");
@@ -159,20 +189,36 @@ extern (C) void kernel_users_finished()
     arch_test_exit(0x10);
 }
 
-extern (C) Frame* la_dispatch(Frame* frame, ulong status, ulong address)
+extern (C) void la_dispatch(Frame* frame, ulong status, ulong address)
 {
     if ((frame.status & 3) != 3)
         panic("LoongArch kernel exception");
+    uint cpu = bootstrap.manager.logicalId(la_cpu_id());
+    if (cpu == uint.max)
+        panic("unregistered PLV3 CPU");
     uint cause = cast(uint)((status >> 16) & 63);
+    bool kicked = cause == 0 && (status & (1UL << 12));
+    la_switch(kernelRoot);
+    userDispatch.enterKernel(cpu, kicked);
+    userDispatch.lock.lock();
+    scope (exit) userDispatch.lock.unlock();
+    uint current = userDispatch.depart(execution, cpu);
+    scope (exit) schedule(cpu, current, frame);
+    if (kicked)
+    {
+        la_ack_user_kick();
+        return;
+    }
     if (cause == 0 && (status & (1UL << 11)))
     {
         la_ack_timer();
         ++tasks[current].ticks;
-        execution.tick();
         if (execution.hasPeer(current))
             ++preemptions;
-        return schedule(frame);
+        return;
     }
+    if (!execution.alive(current))
+        return;
     if ((cause >= 1 && cause <= 7))
     {
         uint access = cause == 3 || cause == 6 ? MapFlags.execute
@@ -180,10 +226,8 @@ extern (C) Frame* la_dispatch(Frame* frame, ulong status, ulong address)
         if (cause <= 3)
         {
             auto result = execution.handleUserFault(current, address, access);
-            if (result == Result.ok)
-                return frame;
-            if (result == Result.wouldBlock)
-                return schedule(frame);
+            if (result == Result.ok || result == Result.wouldBlock)
+                return;
         }
         if (cause == 7 && address == 0x02000000 && current == 0)
         {
@@ -193,7 +237,7 @@ extern (C) Frame* la_dispatch(Frame* frame, ulong status, ulong address)
         else
             line("User task terminated: invalid memory access");
         execution.stopFault(current);
-        return schedule(frame);
+        return;
     }
     if (cause != 11)
     {
@@ -206,10 +250,9 @@ extern (C) Frame* la_dispatch(Frame* frame, ulong status, ulong address)
         write("\n");
         line("PASS user CPU exception contained to its task");
         execution.stopFault(current);
-        return schedule(frame);
+        return;
     }
     frame.pc += 4;
     ++tasks[current].syscalls;
-    execution.invoke(current, frame.x[11], frame.x[4], frame.x[5], frame.x[6]);
-    return schedule(frame);
+    execution.invoke(current, cpu, frame.x[11], frame.x[4], frame.x[5], frame.x[6]);
 }

@@ -10,18 +10,24 @@ enum ThreadState : ubyte
     receiving,
     replying,
     faulting,
-    stopped
+    stopped,
+    pagerWaiting,
+    childWaiting,
+    irqWaiting
 }
 
 struct Thread
 {
     ulong id, task, deadline, peer;
+    ulong affinity = ulong.max;
+    uint lastCpu = uint.max;
     ThreadState state;
     ubyte priority;
     Message message;
     ulong replyToken;
     ulong waitingReply;
     uint replyOwner;
+    uint replyChannel;
     bool callPending;
     Result completion;
 }
@@ -30,6 +36,7 @@ struct Scheduler
 {
     Thread[32] threads;
     uint cursor;
+    uint replySequence;
     Result create(ulong task, ubyte priority, out uint id) @nogc nothrow
     {
         id = 0;
@@ -49,13 +56,14 @@ struct Scheduler
         return Result.exhausted;
     }
 
-    uint next() @nogc nothrow
+    uint next(uint cpu = 0) @nogc nothrow
     {
         uint chosen;
         for (uint n = 1; n <= threads.length; ++n)
         {
             uint i = (cursor + n) % cast(uint) threads.length;
-            if (threads[i].state == ThreadState.ready && (!chosen || threads[i].priority > threads[chosen].priority))
+            if (threads[i].state == ThreadState.ready && (threads[i].affinity & (1UL << cpu))
+                    && (!chosen || threads[i].priority > threads[chosen].priority))
                 chosen = i;
         }
         if (chosen)

@@ -15,7 +15,7 @@ from targets import ROOT, TARGETS
 from rootfs import build_rootfs
 from font_bitmap import FONT_MODULE, GENERATED, prepare as prepare_font
 
-COMMON = [str(p.relative_to(ROOT)) for folder in ('abi', 'kernel', 'servers', 'drivers') for p in sorted((ROOT/folder).rglob('*.d')) if p.name != 'main.d' and p != ROOT/'drivers/video/font.d']
+COMMON = [str(p.relative_to(ROOT)) for folder in ('abi', 'kernel', 'servers', 'drivers') for p in sorted((ROOT/folder).rglob('*.d')) if p.name != 'main.d' and p != ROOT/'drivers/video/font.d' and p.parent != ROOT/'servers/userspace']
 COMMON += [str(FONT_MODULE.relative_to(ROOT)), 'runtime/memory.d']
 
 def run(args):
@@ -49,9 +49,18 @@ def build(arch):
          '-fno-stack-protector', '-Wall', '-Wextra', '-Werror', '-Iruntime/l4sys/include',
          '-c', 'tests/userspace/l4sys.c', '-o', out/'l4sys-probe.o'])
     for name, source, image_base in (('user', 'main', user_base),
-                                     ('child', 'child', user_base + 0x2000)):
-        user_sources = ['abi/native.d', 'runtime/memory.d', 'runtime/native/syscall.d',
-                        f'tests/userspace/{source}.d']
+                                     ('child', 'child', user_base + 0x2000),
+                                     ('pager', 'pager', user_base + 0x2000),
+                                     ('protection', 'protection', user_base + 0x2000),
+                                     ('spinner', 'spinner', user_base + 0x2000),
+                                     ('shared-frame', 'shared_frame', user_base + 0x2000),
+                                     ('root-reader', None, user_base + 0x2000)):
+        user_sources = ['abi/native.d', 'runtime/memory.d', 'runtime/native/syscall.d']
+        if source is None:
+            user_sources += ['abi/root_reader.d', 'drivers/block/device.d', 'servers/vfs/ext.d',
+                             'servers/vfs/volume.d', 'servers/userspace/root_reader.d']
+        else:
+            user_sources.append(f'tests/userspace/{source}.d')
         user_objects = [out/'user-entry.o', out/f'{name}.o']
         if name == 'user':
             user_sources.append('runtime/l4sys/ipc.d')
@@ -69,7 +78,7 @@ SECTIONS {{
  .data : {{ *(.data*) *(.sdata*) *(.got*) }} :data
  .bss : {{ *(.bss*) *(.sbss*) *(COMMON) }} :data
  /DISCARD/ : {{ *(.eh_frame*) *(.comment*) *(.note*) }}
- ASSERT(. <= {user_base + 0x7000:#x}, "Initial user image overlaps stack guard page")
+ ASSERT(. <= {user_base + 0xa000:#x}, "Initial user image overlaps stack guard page")
 }}
 ''')
         run([linker, '--no-relax', '-z', 'max-page-size=4096', '-T', user_script,

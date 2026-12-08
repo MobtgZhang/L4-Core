@@ -2,6 +2,7 @@ module kernel.memory.space;
 
 import abi.native;
 import kernel.memory.physical;
+import kernel.memory.direct : allocateRam, ramAddress;
 import kernel.memory.virtual_;
 
 /// The backend updates one existing leaf table, then synchronizes the local TLB.
@@ -13,13 +14,15 @@ enum initialMappingLimit = 9;
 
 /** Per-process ownership and demand paging, independent of CPU page formats.
  *
- * Mutations are serialized by the boot CPU's exception boundary. Each process
+ * Mutations are serialized while the address space is inactive. Each process
  * owns at most 64 dynamic pages in its preallocated 2 MiB user aperture. Static
  * image/stack mappings are tracked for checked copies but cannot be released by
  * an untrusted process. No user pointer is ever dereferenced in supervisor mode.
  */
 struct UserMemory
 {
+    enum sharedFrameLimit = 8;
+
     private struct Region
     {
         ulong address, pages;
@@ -101,7 +104,33 @@ struct UserMemory
 
     Result allocateFrameRange(ulong pages, out ulong physical) @nogc nothrow
     {
-        return allocator.allocate(pages, physical, 4096, ceiling);
+        return allocateRam(*allocator, pages, ceiling, physical);
+    }
+
+    Result mapSharedFrame(uint slot, ulong physical, out ulong address) @nogc nothrow
+    {
+        address = 0;
+        if (slot >= sharedFrameLimit || !physical || encode is null
+                || heap > ulong.max - (owned.length + sharedFrameLimit) * 4096)
+            return Result.invalid;
+        ulong candidate = heap + (owned.length + slot) * 4096;
+        if ((heap & ~0x1fffffUL) != (candidate & ~0x1fffffUL))
+            return Result.invalid;
+        auto result = mappings.map(candidate, physical, 1, MapFlags.read | MapFlags.user);
+        if (result == Result.ok)
+        {
+            address = candidate;
+            setPage(address, physical, MapFlags.read, false);
+        }
+        return result;
+    }
+
+    Result unmapSharedFrame(ulong address) @nogc nothrow
+    {
+        auto result = mappings.unmap(address);
+        if (result == Result.ok)
+            setPage(address, 0, 0, false);
+        return result;
     }
 
     static bool validFlags(uint flags) @nogc nothrow
@@ -184,9 +213,10 @@ struct UserMemory
         return commit(address, access, true);
     }
 
-    Result commit(ulong address, uint access, bool active) @nogc nothrow
+    Result commit(ulong address, uint access, bool active, UserMemory* source = null,
+            ulong sourceAddress = 0, const(ubyte)[] snapshot = null) @nogc nothrow
     {
-        if (!access || (access & ~7U))
+        if (!access || (access & ~7U) || (snapshot.length && (snapshot.length != 4096 || source !is null)))
             return Result.invalid;
         ulong physical;
         auto known = mappings.translate(address, access | MapFlags.user, physical);
@@ -200,10 +230,24 @@ struct UserMemory
             foreach (ref page; owned)
                 if (!page.physical)
                 {
-                    auto result = allocator.allocate(1, physical, 4096, ceiling);
+                    auto result = allocateFrameRange(1, physical);
                     if (result != Result.ok)
                         return result;
-                    (cast(ubyte*) physical)[0 .. 4096] = 0;
+                    auto bytes = (cast(ubyte*) ramAddress(physical))[0 .. 4096];
+                    if (snapshot.length)
+                        foreach (offset; 0 .. 4096)
+                            bytes[offset] = snapshot[offset];
+                    else if (source is null)
+                        bytes[] = 0;
+                    else
+                    {
+                        result = source.copyIn(sourceAddress, bytes);
+                        if (result != Result.ok)
+                        {
+                            allocator.release(physical, 1);
+                            return result;
+                        }
+                    }
                     ulong aligned = address & ~4095UL;
                     result = mappings.map(aligned, physical, 1, region.flags | MapFlags.user);
                     if (result != Result.ok)
@@ -255,7 +299,7 @@ struct UserMemory
             if (chunk > output.length - done)
                 chunk = output.length - done;
             foreach (i; 0 .. chunk)
-                output[done + i] = (cast(const(ubyte)*) physical)[i];
+                output[done + i] = (cast(const(ubyte)*) ramAddress(physical))[i];
             done += chunk;
         }
         return Result.ok;
@@ -275,7 +319,7 @@ struct UserMemory
             if (chunk > input.length - done)
                 chunk = input.length - done;
             foreach (i; 0 .. chunk)
-                (cast(ubyte*) physical)[i] = input[done + i];
+                (cast(ubyte*) ramAddress(physical))[i] = input[done + i];
             done += chunk;
         }
         return Result.ok;

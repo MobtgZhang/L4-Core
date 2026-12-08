@@ -3,6 +3,7 @@
 .global riscv_trap
 riscv_trap:
     csrrw sp, sscratch, sp
+    beqz sp, riscv_supervisor_trap
     addi sp, sp, -272
     sd zero, 0(sp)
     sd ra, 8(sp)
@@ -37,6 +38,7 @@ riscv_trap:
     sd t6, 248(sp)
     csrr t0, sscratch
     sd t0, 16(sp)
+    csrw sscratch, zero
     csrr t0, sepc
     sd t0, 256(sp)
     csrr t0, sstatus
@@ -44,9 +46,15 @@ riscv_trap:
     mv a0, sp
     csrr a1, scause
     csrr a2, stval
+    ld a3, 272(sp)
     call riscv_dispatch
-    mv sp, a0
     j riscv_restore
+riscv_supervisor_trap:
+    csrrw sp, sscratch, sp
+    csrr a0, scause
+    csrr a1, stval
+    csrr a2, sepc
+    tail riscv_kernel_trap
 .global riscv_enter
 riscv_enter:
     csrw satp, a1
@@ -95,7 +103,8 @@ riscv_restore:
 .global riscv_install
 riscv_install:
     csrw stvec, a0
-    li t0, 0x20
+    csrci sip, 2
+    li t0, 0x22
     csrw sie, t0
     ret
 .global riscv_satp
@@ -126,6 +135,16 @@ sbi_hart_start:
     li a7, 0x48534d
     li a6, 0
     ecall
+    ret
+.global sbi_user_kick
+sbi_user_kick:
+    li a7, 0x735049
+    li a6, 0
+    ecall
+    ret
+.global riscv_ack_user_kick
+riscv_ack_user_kick:
+    csrci sip, 2
     ret
 .global riscv_time
 riscv_time:

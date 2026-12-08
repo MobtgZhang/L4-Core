@@ -4,33 +4,40 @@ import abi.native;
 import kernel.task.execution;
 import kernel.task.image : bootstrapStackTop, loadUserImage;
 import kernel.task.backing : ContextFrames;
-import arch.platform : finishOnKernelStack;
-import arch.target : userBase = bootstrapUserBase;
-import kernel.task.idle : waitForRunnable;
+import kernel.task.dispatch : userDispatch, UserDispatch;
+import arch.target : userBase = bootstrapUserBase, bootstrapRamCeiling;
+import arch.x86_64.smp : cpuManager, logicalCpu, enableLocalApic,
+    calibrateLocalTimer, startLocalTimer, ackLocalTimer, userKickVector;
+import core.atomic : atomicStore;
 import kernel.task.services : systemServices;
 import kernel.memory.virtual_ : MapFlags;
 import arch.x86_64.memory : encodeUserPage, updateUserPage;
 import kernel.memory.physical;
+import kernel.memory.direct : attachRamTables, buildDirectMap;
 import kernel.memory.device;
 import drivers.uart.console;
-import kernel.main : panic;
+import kernel.main : panic, storage;
 
 extern (C) @nogc nothrow
 {
     void port_out(ushort port, ubyte value);
     ubyte port_in(ushort port);
     void load_cr3(ulong physical);
+    bool x86_has_1g_pages();
     ulong read_cr3();
     ulong read_msr(uint msr);
     uint cpu_id();
     void load_tables(void* gdt, void* idt);
-    void context_enter(void* frame);
     void isr_timer();
+    void isr_storage_irq();
+    void isr_user_kick();
     void isr_syscall();
     extern __gshared ulong[32] exception_entries;
     void isr_fatal();
+    void isr_spurious();
     void arch_test_exit(uint code);
 }
+private enum uint storageIrqVector = 0x51;
 struct TablePointer
 {
 align(1):
@@ -66,22 +73,30 @@ struct Frame
 
 static assert(Frame.sizeof == 160);
 static assert(Tss.sizeof == 104);
-__gshared ulong[7] gdt;
 __gshared Gate[256] idt;
-__gshared Tss tss;
-align(16) __gshared ubyte[16384] faultStack;
+private struct LocalCpu
+{
+    ulong[7] gdt;
+    Tss tss;
+    align(16) ubyte[16384] entryStack;
+    align(16) ubyte[4096] faultStack;
+}
+
+private __gshared LocalCpu[UserDispatch.cpuLimit] localCpus;
+private __gshared uint timerCount;
 struct UserTask
 {
-    ulong cr3, stack;
-    Frame* frame;
+    ulong cr3;
+    Frame frame;
     uint syscalls, ticks;
 }
 
 __gshared UserTask[Execution.taskLimit] tasks;
-__gshared uint current, preemptions, ticks;
+__gshared uint preemptions;
 __gshared bool isolationPassed;
 __gshared Execution execution;
 private __gshared ulong kernelRoot;
+private __gshared ulong ramRoot;
 
 // x86-64 page descriptors: bit 7 selects a 2 MiB PDE; NX requires EFER.NXE.
 private enum ulong present = 1;
@@ -97,33 +112,42 @@ void gate(uint number, ulong entry, ubyte flags, ubyte ist = 0)
     idt[number] = Gate(cast(ushort) entry, 8, ist, flags, cast(ushort)(entry >> 16), cast(uint)(entry >> 32), 0);
 }
 
-void tables()
+private void loadLocalTables(uint cpu)
 {
-    gdt[0] = 0;
+    auto local = &localCpus[cpu];
+    auto gdt = local.gdt.ptr;
     gdt[1] = 0x00af9a000000ffffUL; // Kernel code 0x08.
     gdt[2] = 0x00cf92000000ffffUL; // Kernel data 0x10.
     gdt[3] = 0x00cff2000000ffffUL; // User data 0x1b.
     gdt[4] = 0x00affa000000ffffUL; // User code 0x23.
-    ulong address = cast(ulong)&tss;
+    ulong address = cast(ulong)&local.tss;
     gdt[5] = 103 | ((address & 0xffffff) << 16) | (0x89UL << 40) | (((address >> 24) & 0xff) << 56);
     gdt[6] = address >> 32;
-    tss.iomap = 104;
-    tss.ist[0] = cast(ulong)(faultStack.ptr + faultStack.length);
+    local.tss.iomap = 104;
+    local.tss.rsp0 = cast(ulong)(local.entryStack.ptr + local.entryStack.length);
+    local.tss.ist[0] = cast(ulong)(local.faultStack.ptr + local.faultStack.length);
+    auto gdtr = TablePointer(55, cast(ulong) gdt);
+    auto idtr = TablePointer(cast(ushort)(idt.sizeof - 1), cast(ulong) idt.ptr);
+    load_tables(&gdtr, &idtr);
+}
+
+private void initializeIdt()
+{
     foreach (i; 0 .. 256)
         gate(i, cast(ulong)&isr_fatal, 0x8e, 1);
     foreach (i; 0 .. 32)
         gate(i, exception_entries[i], i == 3 || i == 4 ? 0xee : 0x8e, i == 8 ? 1 : 0);
     gate(32, cast(ulong)&isr_timer, 0x8e);
+    gate(storageIrqVector, cast(ulong)&isr_storage_irq, 0x8e);
     gate(128, cast(ulong)&isr_syscall, 0xee);
-    auto gdtr = TablePointer(55, cast(ulong) gdt.ptr);
-    auto idtr = TablePointer(cast(ushort)(idt.sizeof - 1), cast(ulong) idt.ptr);
-    load_tables(&gdtr, &idtr);
+    gate(userKickVector, cast(ulong)&isr_user_kick, 0x8e);
+    gate(255, cast(ulong)&isr_spurious, 0x8e);
 }
 
 private ulong page(ref PhysicalAllocator allocator, ref ContextFrames backing, ulong count = 1)
 {
     ulong address;
-    backing.allocate(allocator, count, 0x40000000, address);
+    backing.allocate(allocator, count, bootstrapRamCeiling, address);
     return address;
 }
 
@@ -171,6 +195,7 @@ private ulong makeAddressSpace(ref PhysicalAllocator allocator, ref ContextFrame
                 panic("PCI MMIO overlaps user aperture");
             entries[slot] = address | present | writable | largePage | noExecute | (1UL << 4) | (1UL << 3);
         }
+    attachRamTables(root, ramRoot);
     return root;
 }
 
@@ -179,20 +204,16 @@ private Result makeTask(ref PhysicalAllocator allocator, uint id)
     auto backing = &execution.backing[id];
     ulong userPt;
     auto root = makeAddressSpace(allocator, *backing, userPt);
-    auto stack = root ? page(allocator, *backing, 4) : 0;
-    if (!stack)
+    if (!root)
         return Result.exhausted;
     auto memory = &execution.memory[id];
-    memory.initialize(&allocator, &updateUserPage, root, userPt, userBase + 0x10000, 0x40000000);
+    memory.initialize(&allocator, &updateUserPage, root, userPt, userBase + 0x10000, bootstrapRamCeiling);
     ulong entry;
     auto result = loadUserImage(allocator, *memory, &encodeUserPage, entry);
     if (result != Result.ok)
         return result;
     tasks[id] = UserTask.init;
     tasks[id].cr3 = root;
-    tasks[id].stack = stack + 4 * 4096;
-    tasks[id].frame = cast(Frame*)(tasks[id].stack - Frame.sizeof);
-    *tasks[id].frame = Frame.init;
     tasks[id].frame.rip = entry;
     tasks[id].frame.rsp = userBase + bootstrapStackTop;
     tasks[id].frame.cs = 0x23;
@@ -202,29 +223,34 @@ private Result makeTask(ref PhysicalAllocator allocator, uint id)
     return Result.ok;
 }
 
-void timer()
+private void setStorageIrq(bool enable)
 {
-    // Remap and mask 8259, then enable only PIT IRQ0 at 100 Hz.
-    port_out(0x20, 0x11);
-    port_out(0xa0, 0x11);
-    port_out(0x21, 0x20);
-    port_out(0xa1, 0x28);
-    port_out(0x21, 4);
-    port_out(0xa1, 2);
-    port_out(0x21, 1);
-    port_out(0xa1, 1);
-    port_out(0x21, 0xfe);
-    port_out(0xa1, 0xff);
-    port_out(0x43, 0x36);
-    port_out(0x40, cast(ubyte)(11932 & 255));
-    port_out(0x40, cast(ubyte)(11932 >> 8));
+    storage.transport.setQueueInterrupt(enable);
+}
+
+private void serviceStorageIrq()
+{
+    if (storage.transport.hasQueueInterrupt())
+        execution.deliverStorageIrq();
+    ackLocalTimer();
 }
 
 void runUsers(ref PhysicalAllocator allocator, BootInfo* info)
 {
     if (execution.initialize(&systemServices, &makeTask) != Result.ok)
         panic("initial task policy");
-    tables();
+    if (cpuManager.cpus[0].hardwareId < 255
+            && storage.transport.configureQueueInterrupt(cast(uint) cpuManager.cpus[0].hardwareId,
+                storageIrqVector) == Result.ok)
+    {
+        if (execution.installStorageIrq(&setStorageIrq) != Result.ok)
+            panic("storage IRQ capability");
+        line("VirtIO block MSI-X queue routed to the BSP");
+    }
+    initializeIdt();
+    loadLocalTables(0);
+    if (buildDirectMap(allocator, info, ramRoot, x86_has_1g_pages()) != Result.ok)
+        panic("build supervisor direct RAM map");
     ContextFrames kernelBacking;
     ulong unusedLeaf;
     kernelRoot = makeAddressSpace(allocator, kernelBacking, unusedLeaf);
@@ -236,37 +262,62 @@ void runUsers(ref PhysicalAllocator allocator, BootInfo* info)
     // Firmware may place its stack beyond our low identity map: switch directly to a private stack.
     line("PASS x86-64 two hardware address spaces prepared (RX code, RW NX stacks)");
     line("PASS x86-64 exceptions and syscall gate installed");
-    timer();
-    current = 0;
-    tss.rsp0 = tasks[0].stack;
-    enter_task(tasks[0].cr3, tasks[0].frame);
+    port_out(0x21, 0xff);
+    port_out(0xa1, 0xff);
+    timerCount = calibrateLocalTimer();
+    if (!timerCount)
+        panic("local APIC timer calibration");
+    startLocalTimer(timerCount);
+    userDispatch.initialize(execution, cpuManager.count);
+    activate(0, 0);
+    atomicStore(userDispatch.ready, true);
+    enter_task(tasks[0].cr3, &tasks[0].frame);
 }
 
-extern (C) void enter_task(ulong cr3, Frame* frame);
-
-Frame* schedule(Frame* saved)
+private Frame* activate(uint cpu, uint task)
 {
-    execution.reapInactive(current);
-    tasks[current].frame = saved;
-    uint next = execution.next(current);
-    if (next == uint.max)
-        next = waitForRunnable(execution, current);
-    if (next == uint.max)
-    {
-        finishOnKernelStack();
-        panic("kernel finish returned");
-    }
-    current = next;
+    userDispatch.claim(execution, cpu, task);
+    auto context = &tasks[task];
     Completion completion;
-    if (execution.resume(current, completion))
+    if (execution.resume(task, completion))
     {
-        tasks[current].frame.rax = completion.result;
-        tasks[current].frame.rsi = completion.word;
-        tasks[current].frame.rdx = completion.replyToken;
+        context.frame.rax = completion.result;
+        context.frame.rsi = completion.word;
+        context.frame.rdx = completion.replyToken;
     }
-    tss.rsp0 = tasks[current].stack;
-    load_cr3(tasks[current].cr3);
-    return tasks[current].frame;
+    return &context.frame;
+}
+
+extern (C) void enter_task(ulong cr3, Frame* frame) @nogc nothrow;
+
+private Frame* schedule(uint cpu, uint previous)
+{
+    uint next = userDispatch.select(execution, cpu, previous);
+    auto frame = activate(cpu, next);
+    load_cr3(tasks[next].cr3);
+    return frame;
+}
+
+void runSecondaryUsers(uint cpu)
+{
+    loadLocalTables(cpu);
+    enableLocalApic();
+    startLocalTimer(timerCount);
+    load_cr3(kernelRoot);
+    userDispatch.lock.lock();
+    uint next = cpu == 1 ? 1 : userDispatch.select(execution, cpu, UserDispatch.noTask);
+    auto frame = activate(cpu, next);
+    ulong root = tasks[next].cr3;
+    userDispatch.lock.unlock();
+    enter_task(root, frame);
+    panic("secondary user entry returned");
+}
+
+private uint detach(uint cpu, Frame* frame)
+{
+    uint task = userDispatch.depart(execution, cpu);
+    tasks[task].frame = *frame;
+    return task;
 }
 
 extern (C) void kernel_users_finished()
@@ -282,7 +333,8 @@ extern (C) void kernel_users_finished()
         panic("user memory and file exit reclamation");
     line("PASS user anonymous memory and file handles reclaimed on exit");
     line("PASS user image and stack frames reclaimed on exit");
-    line("PASS task page tables and kernel stacks reclaimed on exit");
+    line("PASS task page tables reclaimed on exit");
+    userDispatch.report(cpuManager.count);
     line("PASS capability-checked cross-address-space IPC call/reply and timeout");
     line("PASS ring 3 syscalls from both address spaces");
     write("PASS timer preemption switches=");
@@ -295,20 +347,49 @@ extern (C) void kernel_users_finished()
 extern (C) Frame* interrupt_dispatch(Frame* frame, uint vector)
 {
     if ((frame.cs & 3) != 3)
-        panic("unexpected kernel interrupt");
+    {
+        if (vector == storageIrqVector)
+        {
+            userDispatch.lock.lock();
+            serviceStorageIrq();
+            userDispatch.lock.unlock();
+        }
+        else if (vector == 32 || vector == userKickVector)
+            ackLocalTimer();
+        else
+            panic("unexpected kernel interrupt");
+        return frame;
+    }
+    uint cpu = logicalCpu();
+    load_cr3(kernelRoot);
+    userDispatch.enterKernel(cpu, vector == userKickVector);
+    userDispatch.lock.lock();
+    scope (exit) userDispatch.lock.unlock();
+    uint current = detach(cpu, frame);
+    if (vector == storageIrqVector)
+    {
+        serviceStorageIrq();
+        return schedule(cpu, current);
+    }
+    if (vector == userKickVector)
+    {
+        ackLocalTimer();
+        return schedule(cpu, current);
+    }
     if (vector == 32)
     {
-        ++ticks;
+        ackLocalTimer();
         ++tasks[current].ticks;
-        execution.tick();
-        port_out(0x20, 0x20);
         if (execution.hasPeer(current))
             ++preemptions;
-        return schedule(frame);
+        return schedule(cpu, current);
     }
-    ++tasks[current].syscalls;
-    execution.invoke(current, frame.rax, frame.rdi, frame.rsi, frame.rdx);
-    return schedule(frame);
+    if (execution.alive(current))
+    {
+        ++tasks[current].syscalls;
+        execution.invoke(current, cpu, frame.rax, frame.rdi, frame.rsi, frame.rdx);
+    }
+    return schedule(cpu, current);
 }
 
 extern (C) Frame* exception_dispatch(ulong* saved, ulong address)
@@ -320,16 +401,22 @@ extern (C) Frame* exception_dispatch(ulong* saved, ulong address)
     for (uint i = 15; i != 0; --i)
         saved[i + 1] = saved[i - 1];
     auto frame = cast(Frame*)(saved + 2);
+    uint cpu = logicalCpu();
+    load_cr3(kernelRoot);
+    userDispatch.enterKernel(cpu);
+    userDispatch.lock.lock();
+    scope (exit) userDispatch.lock.unlock();
+    uint current = detach(cpu, frame);
+    if (!execution.alive(current))
+        return schedule(cpu, current);
     if (vector == 14)
     {
         uint access = error & 16 ? MapFlags.execute : error & 2 ? MapFlags.write : MapFlags.read;
         if (!(error & 1))
         {
             auto result = execution.handleUserFault(current, address, access);
-            if (result == Result.ok)
-                return frame;
-            if (result == Result.wouldBlock)
-                return schedule(frame);
+            if (result == Result.ok || result == Result.wouldBlock)
+                return schedule(cpu, current);
         }
         if (address == 0x02000000 && (error & 7) == 7 && current == 0)
         {
@@ -342,7 +429,7 @@ extern (C) Frame* exception_dispatch(ulong* saved, ulong address)
     else
         line("PASS user CPU exception contained to its task");
     execution.stopFault(current);
-    return schedule(frame);
+    return schedule(cpu, current);
 }
 
 extern (C) void fatal_exception(ulong* frame)

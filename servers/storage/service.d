@@ -38,14 +38,14 @@ struct StorageService
             if (result != Result.ok)
                 return result;
             result = transport.initialize(allocator, candidate);
-            if (result == Result.exhausted)
-                return result;
             if (result == Result.ok)
                 result = probeRoot(transport.interface_());
             if (result == Result.ok)
                 return bindRoot(manager, root);
-            result = transport.reset(allocator);
-            if (result != Result.ok)
+            auto resetResult = transport.reset(allocator);
+            if (resetResult != Result.ok)
+                return resetResult;
+            if (result == Result.exhausted)
                 return result;
             ++discardedCandidates;
             transport.initializationPhase = "PCI root discovery";

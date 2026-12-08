@@ -2,7 +2,6 @@ module kernel.memory.physical;
 import abi.bootinfo;
 import abi.native;
 
-// Bounded allocator: only conventional UEFI pages; all boot allocations remain reserved.
 // Caller serializes changes (kernel big lock / single BSP during bootstrap).
 struct PhysicalAllocator
 {
@@ -70,7 +69,8 @@ struct PhysicalAllocator
         return Result.ok;
     }
 
-    Result allocate(ulong pages, out ulong base, ulong alignment = 4096, ulong ceiling = ulong.max) @nogc nothrow
+    Result allocate(ulong pages, out ulong base, ulong alignment = 4096, ulong ceiling = ulong.max,
+            ulong floor = 0) @nogc nothrow
     {
         base = 0;
         if (!pages || pages > ulong.max / 4096 || alignment < 4096 || (alignment & (alignment - 1)))
@@ -84,9 +84,10 @@ struct PhysicalAllocator
         for (uint i = 0; i < count; ++i)
         {
             auto e = free[i];
-            if (e.first > ulong.max - (alignment - 1))
+            ulong candidate = e.first < floor ? floor : e.first;
+            if (candidate > ulong.max - (alignment - 1))
                 continue;
-            ulong start = (e.first + alignment - 1) & ~(alignment - 1);
+            ulong start = (candidate + alignment - 1) & ~(alignment - 1);
             ulong end = e.first + e.pages * 4096;
             if (start >= ceiling || bytes > ceiling - start || start > end || bytes > end - start)
                 continue;
@@ -150,7 +151,7 @@ struct PhysicalAllocator
             return Result.invalid;
         auto map = cast(const MemoryRegion*) b.memoryMap;
         for (uint i = 0; i < b.memoryCount; ++i)
-            if (map[i].kind == 7)
+            if (map[i].kind == MemoryKind.conventional)
             {
                 auto err = add(map[i].base, map[i].length);
                 if (err != Result.ok && err != Result.invalid)

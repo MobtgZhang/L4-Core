@@ -1,25 +1,38 @@
 module kernel.task.services;
 
 import abi.native;
+import drivers.block.device : BlockDevice;
 import kernel.capability.space;
 import kernel.memory.space;
 import kernel.memory.virtual_ : MapFlags;
 import servers.device_manager.service;
 import servers.vfs.service;
 import servers.vfs.session;
+import servers.vfs.volume : Volume;
 import kernel.system.identity : systemIdentity;
 
 /** Native service boundary. User buffers are copied through owned physical
- * mappings before entering filesystem/driver code. This bootstrap dispatcher
- * runs on the boot CPU with interrupts masked; AP workers never enter it.
- * Moving the services into separate processes requires an IPC transport, not
- * changes to disk parsers, device contracts or architecture exception frames.
+ * mappings before entering filesystem/driver code. Calls are serialized by
+ * the execution lock with interrupts masked on the issuing CPU.
  */
 struct KernelServices
 {
     Vfs* filesystem;
     DeviceManager* devices;
     FileSessions files;
+    private Volume rootVolume;
+
+    Result attachRootVolume(BlockDevice device, ulong first, ulong sectors) @nogc nothrow
+    {
+        if (rootVolume.sectors || !sectors || sectors > long.max)
+            return Result.invalid;
+        return rootVolume.attach(device, first, sectors);
+    }
+
+    bool hasRootVolume() const @nogc nothrow
+    {
+        return rootVolume.sectors != 0;
+    }
 
     private static long error(Result result) @nogc nothrow
     {
@@ -55,6 +68,25 @@ struct KernelServices
         // consuming a file offset or reading a device with destructive semantics.
         ubyte[512] buffer;
         size_t count;
+        if (number == Syscall.blockSectors || number == Syscall.blockRead)
+        {
+            CapabilitySpace.Slot* capability;
+            result = capabilities.lookup(first, Rights.read, capability);
+            if (result != Result.ok)
+                return error(result);
+            if (capability.kind != ObjectKind.blockVolume || capability.object != 1)
+                return error(Result.denied);
+            if (number == Syscall.blockSectors)
+                return second || third ? error(Result.invalid) : cast(long) rootVolume.sectors;
+            if (second >= rootVolume.sectors)
+                return error(Result.invalid);
+            result = memory.validate(third, buffer.length, MapFlags.write);
+            if (result == Result.ok)
+                result = rootVolume.read(second * 512, buffer[]);
+            if (result == Result.ok)
+                result = memory.copyOut(third, buffer[]);
+            return error(result);
+        }
         if (number == Syscall.write || number == Syscall.deviceWrite || number == Syscall.deviceRead)
         {
             if (devices is null)
@@ -129,6 +161,15 @@ struct KernelServices
             return result == Result.ok ? cast(long) count : error(result);
         case Syscall.fileSeek:
             return error(files.seek(owner, first, second));
+        case Syscall.fileSize:
+            if (second || third)
+                return error(Result.invalid);
+            result = files.fileSize(*filesystem, owner, first, address);
+            if (result != Result.ok)
+                return error(result);
+            return address <= long.max ? cast(long) address : error(Result.overflow);
+        case Syscall.fileSeekEnd:
+            return error(third ? Result.invalid : files.seekEnd(*filesystem, owner, first, cast(long) second));
         case Syscall.fileClose:
             return error(files.close(*filesystem, owner, first));
         default:

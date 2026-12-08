@@ -6,9 +6,12 @@ import kernel.ipc.endpoint;
 import kernel.task.model;
 import kernel.memory.space;
 import kernel.memory.physical : PhysicalAllocator;
+import kernel.memory.direct : ramAddress;
+import kernel.main : panic;
 import kernel.task.services;
 import kernel.task.backing : ContextFrames;
 import kernel.task.image : stageUserImage;
+import kernel.task.dispatch : userDispatch;
 
 /// Register-independent return values, translated to CPU registers by arch/.
 struct Completion
@@ -18,28 +21,27 @@ struct Completion
     ulong replyToken;
 }
 
-/**
- * Execution policy for isolated tasks on the boot CPU.
- *
- * The boot CPU executes kernel entries with interrupts masked. APs currently
- * execute independent kernel work queues; they never access this scheduler.
- * A global kernel lock is required before extending it to SMP task
- * execution. Keeping saved CPU frames in arch/ avoids leaking register layouts
- * into IPC and capability policy.
- */
+/// Kernel entries serialize access to execution policy. Register frames live in arch/.
 struct Execution
 {
     enum bootstrapTasks = 2;
     enum taskLimit = 4;
     alias CreateContext = Result function(ref PhysicalAllocator, uint) @nogc nothrow;
+    alias SetStorageIrq = void function(bool) @nogc nothrow;
+
+    private enum uint storageIrqOwner = 1;
+    private SetStorageIrq setStorageIrq;
+    private ulong storageIrqDeadline;
+    private bool storageIrqArmed, storageIrqPending;
 
     private struct Child
     {
         uint generation = 1;
         uint parent;
+        uint pager;
         int exitCode;
         bool contextReclaimed;
-        ulong faultAddress;
+        ulong faultAddress, faultToken;
         uint faultAccess;
         ulong offeredCapability;
         uint offeredRights;
@@ -48,18 +50,50 @@ struct Execution
     Scheduler scheduler;
     CapabilitySpace[taskLimit] capabilities;
     Endpoint endpoint;
+    private struct ServiceEndpoint
+    {
+        Endpoint queue;
+        ulong root;
+        uint owner;
+    }
+
+    private ServiceEndpoint[8] serviceEndpoints;
     Completion[taskLimit] completions;
     bool[taskLimit] pending;
     bool[taskLimit] blocked;
+    private ulong[taskLimit] ipcOutput;
+    bool[taskLimit] onCpu;
     UserMemory[taskLimit] memory;
     ContextFrames[taskLimit] backing;
     private Child[taskLimit - bootstrapTasks] children;
+    private struct FaultWait
+    {
+        ulong child, deadline;
+    }
+
+    private FaultWait[taskLimit] faultWaits;
+    private FaultWait[taskLimit] childWaits;
+    private struct FrameSnapshot
+    {
+        ulong physical, selector;
+        uint owner;
+    }
+
+    private FrameSnapshot[16] snapshots;
+    private struct FrameMapping
+    {
+        ulong address, selector;
+    }
+
+    private FrameMapping[UserMemory.sharedFrameLimit][taskLimit] sharedFrames;
+    private ulong nextFaultToken;
     KernelServices* services;
     private PhysicalAllocator* resourceAllocator;
     private CreateContext buildContext;
     private ulong baselinePages;
     private bool cleanupFailed;
     ulong ticks;
+    ulong onlineCpus = 1;
     uint sends, calls, replies, receives, timeouts, denied, stale, exceptions;
 
     Result initialize(KernelServices* services, CreateContext buildContext) @nogc nothrow
@@ -93,6 +127,14 @@ struct Execution
             if (result != Result.ok || selector != consoleCapability)
                 return Result.invalid;
         }
+        if (services !is null && services.hasRootVolume())
+        {
+            ulong selector;
+            auto result = capabilities[1].createAt(cast(uint) bootstrapRootVolumeCapability,
+                1, ObjectKind.blockVolume, Rights.read | Rights.grant | Rights.control, selector);
+            if (result != Result.ok)
+                return result;
+        }
         scheduler.threads[1].state = ThreadState.running;
         scheduler.cursor = 1;
         return Result.ok;
@@ -100,7 +142,79 @@ struct Execution
 
     static bool handles(ulong number) @nogc nothrow
     {
-        return number <= Syscall.capTake;
+        return number <= Syscall.max;
+    }
+
+    Result installStorageIrq(SetStorageIrq configure) @nogc nothrow
+    {
+        if (configure is null || setStorageIrq !is null)
+            return Result.invalid;
+        ulong selector;
+        auto result = capabilities[storageIrqOwner].createAt(cast(uint) bootstrapStorageIrqCapability,
+            1, ObjectKind.irq, Rights.read | Rights.control, selector);
+        if (result == Result.ok)
+            setStorageIrq = configure;
+        return result;
+    }
+
+    private void reapStorageIrq(uint owner) @nogc nothrow
+    {
+        if (owner != storageIrqOwner || setStorageIrq is null)
+            return;
+        CapabilitySpace.Slot* slot;
+        if (capabilities[owner].lookup(bootstrapStorageIrqCapability, Rights.control, slot) == Result.ok)
+            return;
+        setStorageIrq(false);
+        setStorageIrq = null;
+        storageIrqDeadline = 0;
+        storageIrqArmed = storageIrqPending = false;
+    }
+
+    void deliverStorageIrq() @nogc nothrow
+    {
+        if (!storageIrqArmed)
+            return;
+        storageIrqArmed = false;
+        setStorageIrq(false);
+        auto thread = &scheduler.threads[storageIrqOwner + 1];
+        if (thread.state == ThreadState.irqWaiting)
+        {
+            storageIrqDeadline = 0;
+            thread.state = ThreadState.ready;
+        }
+        else
+            storageIrqPending = true;
+    }
+
+    private Result storageIrq(uint owner, ulong operation, ulong selector, ulong duration, ulong reserved)
+        @nogc nothrow
+    {
+        bool rearm = operation == Syscall.irqRearm;
+        if (reserved || (rearm && duration) || duration > ulong.max - ticks)
+            return Result.invalid;
+        CapabilitySpace.Slot* slot;
+        auto result = capabilities[owner].lookup(selector, rearm ? Rights.control : Rights.read, slot);
+        if (result != Result.ok)
+            return result;
+        if (slot.kind != ObjectKind.irq || owner != storageIrqOwner || setStorageIrq is null)
+            return Result.denied;
+        if (rearm)
+        {
+            if (storageIrqArmed || storageIrqPending)
+                return Result.busy;
+            storageIrqArmed = true;
+            setStorageIrq(true);
+        }
+        else if (storageIrqPending)
+            storageIrqPending = false;
+        else
+        {
+            if (!duration || !storageIrqArmed)
+                return Result.wouldBlock;
+            storageIrqDeadline = ticks + duration;
+            scheduler.threads[owner + 1].state = ThreadState.irqWaiting;
+        }
+        return Result.ok;
     }
 
     private Result spawn(uint parent, ulong factory, ulong pathAddress, ulong pathLength,
@@ -145,6 +259,7 @@ struct Execution
                 thread.priority = 8;
                 thread.state = ThreadState.ready;
                 child.parent = parent + 1;
+                child.pager = parent + 1;
                 child.contextReclaimed = false;
                 child.faultAccess = 0;
                 child.offeredCapability = 0;
@@ -167,6 +282,14 @@ struct Execution
 
     private Result findChild(uint parent, ulong handle, out uint index) @nogc nothrow
     {
+        auto result = lookupChild(handle, index);
+        if (result != Result.ok)
+            return result;
+        return children[index - bootstrapTasks].parent == parent + 1 ? Result.ok : Result.denied;
+    }
+
+    private Result lookupChild(ulong handle, out uint index) @nogc nothrow
+    {
         uint threadId = cast(uint) handle;
         if (threadId <= bootstrapTasks || threadId > taskLimit)
             return Result.stale;
@@ -174,8 +297,43 @@ struct Execution
         auto child = &children[index - bootstrapTasks];
         if (!child.parent || child.generation != cast(uint)(handle >> 32))
             return Result.stale;
-        if (child.parent != parent + 1)
-            return Result.denied;
+        return Result.ok;
+    }
+
+    private ulong childHandle(uint index) const @nogc nothrow
+    {
+        return (cast(ulong) children[index - bootstrapTasks].generation << 32) | (index + 1);
+    }
+
+    private Result bindPager(uint parent, ulong handle, ulong pagerHandle) @nogc nothrow
+    {
+        uint index;
+        auto result = findChild(parent, handle, index);
+        if (result != Result.ok)
+            return result;
+        if (!alive(index))
+            return Result.stale;
+        if (scheduler.threads[index + 1].state == ThreadState.faulting)
+            return Result.busy;
+
+        uint handler = parent;
+        if (pagerHandle)
+        {
+            result = findChild(parent, pagerHandle, handler);
+            if (result != Result.ok)
+                return result;
+            if (!alive(handler))
+                return Result.stale;
+            for (uint ancestor = handler; ancestor >= bootstrapTasks;
+                    ancestor = children[ancestor - bootstrapTasks].pager - 1)
+                if (ancestor == index)
+                    return Result.invalid;
+        }
+        auto child = &children[index - bootstrapTasks];
+        uint previous = child.pager - 1;
+        if (previous != handler && faultWaits[previous].child == handle)
+            wakePager(previous, Completion(cast(ulong)-cast(long) Result.cancelled, 0, 0));
+        child.pager = handler + 1;
         return Result.ok;
     }
 
@@ -215,6 +373,46 @@ struct Execution
         return Result.ok;
     }
 
+    private Result createEndpoint(uint owner, ulong factory, out ulong selector) @nogc nothrow
+    {
+        CapabilitySpace.Slot* authority;
+        auto result = capabilities[owner].lookup(factory, Rights.control, authority);
+        if (result != Result.ok)
+            return result;
+        if (authority.kind != ObjectKind.factory || authority.object != 1)
+            return Result.denied;
+        foreach (uint index, ref service; serviceEndpoints)
+            if (!service.root)
+            {
+                uint channel = index + 2;
+                result = capabilities[owner].create(channel, ObjectKind.endpoint,
+                    Rights.read | Rights.write | Rights.grant | Rights.control, selector);
+                if (result == Result.ok)
+                {
+                    service = ServiceEndpoint.init;
+                    service.queue.channel = channel;
+                    service.root = selector;
+                    service.owner = owner;
+                }
+                return result;
+            }
+        return Result.exhausted;
+    }
+
+    private void reapEndpoints(uint owner) @nogc nothrow
+    {
+        foreach (ref service; serviceEndpoints)
+            if (service.root && service.owner == owner)
+            {
+                CapabilitySpace.Slot* slot;
+                if (capabilities[owner].lookup(service.root, 0, slot) == Result.stale)
+                {
+                    service.queue.close(scheduler);
+                    service = ServiceEndpoint.init;
+                }
+            }
+    }
+
     private Result takeCapability(uint index, out ulong selector) @nogc nothrow
     {
         if (index < bootstrapTasks)
@@ -237,33 +435,220 @@ struct Execution
         auto result = memory[index].fault(address, access);
         if (result != Result.wouldBlock)
             return result;
+        if (nextFaultToken == ulong.max)
+            return Result.exhausted;
         auto child = &children[index - bootstrapTasks];
         child.faultAddress = address & ~4095UL;
         child.faultAccess = access;
+        child.faultToken = ++nextFaultToken;
         scheduler.threads[index + 1].state = ThreadState.faulting;
+        uint handler = child.pager - 1;
+        if (scheduler.threads[handler + 1].state == ThreadState.pagerWaiting
+                && (!faultWaits[handler].child || faultWaits[handler].child == childHandle(index)))
+            wakePager(handler, Completion(access, child.faultAddress, child.faultToken));
         return Result.wouldBlock;
     }
 
-    private Result pager(uint parent, ulong operation, ulong handle, ulong address, ulong access) @nogc nothrow
+    private void wakePager(uint parent, Completion completion) @nogc nothrow
     {
-        uint index;
-        auto result = findChild(parent, handle, index);
+        faultWaits[parent] = FaultWait.init;
+        completions[parent] = completion;
+        scheduler.threads[parent + 1].state = ThreadState.ready;
+    }
+
+    private Result snapshotPage(uint owner, ulong address, out ulong selector) @nogc nothrow
+    {
+        if (address % 4096)
+            return Result.invalid;
+        foreach (uint index, ref snapshot; snapshots)
+            if (!snapshot.physical)
+            {
+                ulong physical;
+                auto result = memory[owner].allocateFrameRange(1, physical);
+                if (result != Result.ok)
+                    return result;
+                result = memory[owner].copyIn(address, (cast(ubyte*) ramAddress(physical))[0 .. 4096]);
+                if (result == Result.ok)
+                    result = capabilities[owner].create(index + 1, ObjectKind.frame,
+                        Rights.read | Rights.grant | Rights.control, selector);
+                if (result == Result.ok)
+                    snapshot = FrameSnapshot(physical, selector, owner);
+                else if (resourceAllocator.release(physical, 1) != Result.ok)
+                    cleanupFailed = true;
+                return result;
+            }
+        return Result.exhausted;
+    }
+
+    private Result resolveFrame(uint task, ulong selector, out ulong physical) @nogc nothrow
+    {
+        CapabilitySpace.Slot* slot;
+        auto result = capabilities[task].lookup(selector, Rights.read, slot);
         if (result != Result.ok)
             return result;
-        if (operation == Syscall.pagerPoll && (address || access))
+        if (slot.kind != ObjectKind.frame || !slot.object || slot.object > snapshots.length)
             return Result.invalid;
-        auto child = &children[index - bootstrapTasks];
-        if (!child.faultAccess || scheduler.threads[index + 1].state != ThreadState.faulting)
-            return Result.wouldBlock;
-        if (operation == Syscall.pagerPoll)
+        physical = snapshots[slot.object - 1].physical;
+        return physical ? Result.ok : Result.stale;
+    }
+
+    private Result mapFrame(uint task, ulong selector, out ulong address) @nogc nothrow
+    {
+        ulong physical;
+        auto result = resolveFrame(task, selector, physical);
+        if (result != Result.ok)
+            return result;
+        foreach (uint index, ref mapping; sharedFrames[task])
+            if (!mapping.address)
+            {
+                result = memory[task].mapSharedFrame(index, physical, address);
+                if (result == Result.ok)
+                    mapping = FrameMapping(address, selector);
+                return result;
+            }
+        return Result.exhausted;
+    }
+
+    private void removeFrameMapping(uint task, ref FrameMapping mapping) @nogc nothrow
+    {
+        if (memory[task].unmapSharedFrame(mapping.address) != Result.ok)
+            panic("shared frame mapping missing");
+        mapping = FrameMapping.init;
+    }
+
+    private Result unmapFrame(uint task, ulong address) @nogc nothrow
+    {
+        if (!address || (address & 4095))
+            return Result.invalid;
+        foreach (ref mapping; sharedFrames[task])
+            if (mapping.address == address)
+            {
+                if (onCpu[task])
+                    userDispatch.quiesce(task, scheduler.threads[task + 1].lastCpu);
+                removeFrameMapping(task, mapping);
+                return Result.ok;
+            }
+        return Result.notFound;
+    }
+
+    private void reapSnapshots(uint owner) @nogc nothrow
+    {
+        bool[UserMemory.sharedFrameLimit][taskLimit] staleMappings;
+        ulong targets;
+        foreach (uint task, ref mappings; sharedFrames)
+            foreach (uint index, ref mapping; mappings)
+                if (mapping.address)
+                {
+                    CapabilitySpace.Slot* slot;
+                    if (capabilities[task].lookup(mapping.selector, Rights.read, slot) != Result.ok)
+                    {
+                        staleMappings[task][index] = true;
+                        if (onCpu[task])
+                            targets |= userDispatch.ownerMask(task, scheduler.threads[task + 1].lastCpu);
+                    }
+                }
+        if (targets)
+            userDispatch.quiesceMany(targets);
+        foreach (uint task, ref mappings; sharedFrames)
+            foreach (uint index, ref mapping; mappings)
+                if (staleMappings[task][index])
+                    removeFrameMapping(task, mapping);
+        foreach (ref snapshot; snapshots)
+            if (snapshot.physical && snapshot.owner == owner)
+            {
+                CapabilitySpace.Slot* slot;
+                if (capabilities[owner].lookup(snapshot.selector, 0, slot) == Result.stale)
+                {
+                    if (resourceAllocator.release(snapshot.physical, 1) != Result.ok)
+                        cleanupFailed = true;
+                    snapshot = FrameSnapshot.init;
+                }
+            }
+    }
+
+    private Result pager(uint handler, ulong operation, ulong handle, ulong first, ulong second) @nogc nothrow
+    {
+        bool supplying = operation == Syscall.pagerSupply || operation == Syscall.pagerSupplyFrame;
+        bool rejecting = operation == Syscall.pagerReject;
+        bool tokenReply = supplying || rejecting;
+        if (rejecting && second)
+            return Result.invalid;
+        uint index;
+        if (handle)
         {
-            completions[parent].word = child.faultAddress;
-            completions[parent].replyToken = child.faultAccess;
+            auto result = lookupChild(handle, index);
+            if (result != Result.ok)
+                return result;
+            if (children[index - bootstrapTasks].pager != handler + 1)
+                return Result.denied;
+        }
+        else
+        {
+            if (operation != Syscall.pagerWait && !tokenReply)
+                return Result.invalid;
+            foreach (uint slot, ref client; children)
+                if (client.parent && client.pager == handler + 1 && client.faultAccess
+                        && scheduler.threads[slot + bootstrapTasks + 1].state == ThreadState.faulting
+                        && (operation == Syscall.pagerWait || client.faultToken == first))
+                {
+                    index = slot + bootstrapTasks;
+                    break;
+                }
+            if (!index && tokenReply)
+                return Result.stale;
+        }
+        if ((operation == Syscall.pagerPoll && (first || second))
+                || (operation == Syscall.pagerWait && second))
+            return Result.invalid;
+        auto child = index ? &children[index - bootstrapTasks] : null;
+        bool waiting = child !is null && child.faultAccess
+            && scheduler.threads[index + 1].state == ThreadState.faulting;
+        if (operation == Syscall.pagerWait)
+        {
+            if (index && !alive(index))
+                return Result.stale;
+            if (waiting)
+                completions[handler] = Completion(child.faultAccess, child.faultAddress, child.faultToken);
+            else
+            {
+                if (first > ulong.max - ticks)
+                    return Result.overflow;
+                faultWaits[handler] = FaultWait(handle, first ? ticks + first : 0);
+                scheduler.threads[handler + 1].state = ThreadState.pagerWaiting;
+            }
             return Result.ok;
         }
-        if (address != child.faultAddress || access != child.faultAccess)
+        if (tokenReply && (!waiting || first != child.faultToken))
+            return Result.stale;
+        if (!waiting)
+            return Result.wouldBlock;
+        if (rejecting)
+        {
+            stopTask(index, -cast(int) Result.denied, false);
+            return Result.ok;
+        }
+        if (operation == Syscall.pagerPoll)
+        {
+            completions[handler].word = child.faultAddress;
+            completions[handler].replyToken = child.faultAccess;
+            return Result.ok;
+        }
+        if (operation == Syscall.pagerResolve && (first != child.faultAddress || second != child.faultAccess))
             return Result.invalid;
-        result = memory[index].commit(address, child.faultAccess, false);
+        bool copy = operation == Syscall.pagerSupply && second;
+        if (copy && second % 4096)
+            return Result.invalid;
+        const(ubyte)[] snapshot;
+        if (operation == Syscall.pagerSupplyFrame)
+        {
+            ulong physical;
+            auto result = resolveFrame(handler, second, physical);
+            if (result != Result.ok)
+                return result;
+            snapshot = (cast(const(ubyte)*) ramAddress(physical))[0 .. 4096];
+        }
+        auto result = memory[index].commit(child.faultAddress, child.faultAccess, false,
+            copy ? &memory[handler] : null, copy ? second : 0, snapshot);
         if (result == Result.ok)
         {
             child.faultAccess = 0;
@@ -281,12 +666,13 @@ struct Execution
             ++stale;
     }
 
-    void invoke(uint index, ulong number, ulong argument, ulong word, ulong timeout) @nogc nothrow
+    void invoke(uint index, uint cpu, ulong number, ulong argument, ulong word, ulong timeout) @nogc nothrow
     {
         uint threadId = index + 1;
         completions[index] = Completion.init;
         pending[index] = true;
         blocked[index] = false;
+        ipcOutput[index] = 0;
         if (!handles(number))
         {
             setError(index, Result.unsupported);
@@ -313,19 +699,97 @@ struct Execution
         }
         if (number == Syscall.processWait)
         {
-            if (word || timeout)
+            if (timeout || word > ulong.max - ticks)
             {
                 setError(index, Result.invalid);
                 return;
             }
             auto result = waitChild(index, argument, completions[index].word);
+            if (result == Result.wouldBlock && word)
+            {
+                childWaits[index] = FaultWait(argument, ticks + word);
+                scheduler.threads[threadId].state = ThreadState.childWaiting;
+                return;
+            }
             if (result != Result.ok)
                 setError(index, result);
             return;
         }
-        if (number == Syscall.pagerPoll || number == Syscall.pagerResolve)
+        if (number == Syscall.processCancel)
+        {
+            if (word || timeout)
+            {
+                setError(index, Result.invalid);
+                return;
+            }
+            uint childIndex;
+            auto result = findChild(index, argument, childIndex);
+            if (result == Result.ok && !alive(childIndex))
+                result = Result.stale;
+            if (result == Result.ok)
+                stopTask(childIndex, -cast(int) Result.cancelled, false);
+            else
+                setError(index, result);
+            return;
+        }
+        if (number == Syscall.pagerBind)
+        {
+            auto result = timeout ? Result.invalid : bindPager(index, argument, word);
+            if (result != Result.ok)
+                setError(index, result);
+            return;
+        }
+        if (number == Syscall.irqWait || number == Syscall.irqRearm)
+        {
+            auto result = storageIrq(index, number, argument, word, timeout);
+            if (result != Result.ok)
+                setError(index, result);
+            return;
+        }
+        if (number == Syscall.cpuAffinity)
+        {
+            if (word || timeout || (argument & ~onlineCpus))
+                setError(index, Result.invalid);
+            else
+            {
+                if (argument)
+                    scheduler.threads[threadId].affinity = argument;
+                completions[index] = Completion(0, cpu, onlineCpus);
+            }
+            return;
+        }
+        if (number == Syscall.pagerPoll || number == Syscall.pagerResolve
+                || number == Syscall.pagerWait || number == Syscall.pagerSupply
+                || number == Syscall.pagerSupplyFrame || number == Syscall.pagerReject)
         {
             auto result = pager(index, number, argument, word, timeout);
+            if (result != Result.ok)
+                setError(index, result);
+            return;
+        }
+        if (number == Syscall.frameSnapshot)
+        {
+            auto result = word || timeout ? Result.invalid : snapshotPage(index, argument, completions[index].word);
+            if (result != Result.ok)
+                setError(index, result);
+            return;
+        }
+        if (number == Syscall.frameMap || number == Syscall.frameUnmap)
+        {
+            if (word || timeout)
+            {
+                setError(index, Result.invalid);
+                return;
+            }
+            auto result = number == Syscall.frameMap ? mapFrame(index, argument, completions[index].word)
+                : unmapFrame(index, argument);
+            if (result != Result.ok)
+                setError(index, result);
+            return;
+        }
+        if (number == Syscall.endpointCreate)
+        {
+            auto result = word || timeout ? Result.invalid : createEndpoint(index, argument, completions[index].word);
             if (result != Result.ok)
                 setError(index, result);
             return;
@@ -343,24 +807,12 @@ struct Execution
                 setError(index, result);
             return;
         }
-        if (number == Syscall.write || number >= Syscall.memoryReserve)
+        if (number == Syscall.write || (number >= Syscall.memoryReserve && number < Syscall.ipcSendMessage)
+                || number == Syscall.blockSectors || number == Syscall.blockRead)
         {
             long result = services is null ? -cast(long) Result.unsupported
                 : services.invoke(index + 1, memory[index], capabilities[index], number, argument, word, timeout);
             completions[index].result = cast(ulong) result;
-            return;
-        }
-        Message message;
-        message.length = 1;
-        message.words[0] = word;
-
-        if (number == Syscall.ipcReply)
-        {
-            auto result = endpoint.reply(scheduler, threadId, argument, message);
-            if (result == Result.ok)
-                ++replies;
-            else
-                setError(index, result);
             return;
         }
         if (number == Syscall.capDerive)
@@ -383,57 +835,127 @@ struct Execution
             auto result = capabilities[index].revoke(argument);
             if (result != Result.ok)
                 setError(index, result);
+            else
+            {
+                reapSnapshots(index);
+                reapEndpoints(index);
+                reapStorageIrq(index);
+            }
             return;
         }
 
-        CapabilitySpace.Slot* capability;
-        uint rights = number == Syscall.ipcReceive ? Rights.read : Rights.write;
-        auto result = capabilities[index].lookup(argument, rights, capability);
-        if (result != Result.ok)
-        {
+        auto result = invokeIpc(index, cast(Syscall) number, argument, word, timeout);
+        if (result == Result.wouldBlock)
+            blocked[index] = true;
+        else if (result != Result.ok)
             setError(index, result);
-            return;
-        }
-        if (capability.kind != ObjectKind.endpoint || capability.object != 1)
+    }
+
+    private Result invokeIpc(uint index, Syscall operation, ulong argument, ulong word, ulong timeout) @nogc nothrow
+    {
+        uint threadId = index + 1;
+        bool extended = operation >= Syscall.ipcSendMessage;
+        if (extended)
+            operation = cast(Syscall)(operation - Syscall.ipcSendMessage + Syscall.ipcSend);
+
+        Endpoint* queue;
+        if (operation != Syscall.ipcReply)
         {
-            setError(index, Result.invalid);
-            return;
+            CapabilitySpace.Slot* capability;
+            uint rights = operation == Syscall.ipcReceive ? Rights.read : Rights.write;
+            auto result = capabilities[index].lookup(argument, rights, capability);
+            if (result != Result.ok)
+                return result;
+            if (capability.kind != ObjectKind.endpoint)
+                return Result.invalid;
+            if (capability.object == 1)
+                queue = &endpoint;
+            else if (capability.object >= 2 && capability.object - 2 < serviceEndpoints.length
+                    && serviceEndpoints[capability.object - 2].root)
+                queue = &serviceEndpoints[capability.object - 2].queue;
+            else
+                return Result.stale;
         }
-        if (timeout > ulong.max - ticks)
-        {
-            setError(index, Result.overflow);
-            return;
-        }
+
+        if (operation == Syscall.ipcReply && extended && timeout)
+            return Result.invalid;
+        if (operation != Syscall.ipcReply && timeout > ulong.max - ticks)
+            return Result.overflow;
         ulong deadline = timeout == 0 ? 0 : ticks + timeout;
-        switch (number)
+        Message message;
+        ulong destination;
+        if (!extended)
         {
-        case Syscall.ipcSend:
-            result = endpoint.send(scheduler, threadId, message, deadline);
+            message.length = 1;
+            message.words[0] = word;
+        }
+        else
+        {
+            if (!word || word % Message.alignof)
+                return Result.invalid;
+            if (operation != Syscall.ipcReceive)
+            {
+                auto result = memory[index].copyIn(word, (cast(ubyte*) &message)[0 .. Message.sizeof]);
+                if (result != Result.ok)
+                    return result;
+                if (message.length > message.words.length)
+                    return Result.invalid;
+                message.words[message.length .. $] = 0;
+            }
+            if (operation == Syscall.ipcReceive || operation == Syscall.ipcCall)
+            {
+                auto result = memory[index].validate(word, Message.sizeof, MemoryAccess.write);
+                if (result != Result.ok)
+                    return result;
+                destination = word;
+            }
+        }
+        Result result;
+        switch (operation) with (Syscall)
+        {
+        case ipcSend:
+            result = queue.send(scheduler, threadId, message, deadline);
             if (result == Result.ok || result == Result.wouldBlock)
                 ++sends;
             break;
-        case Syscall.ipcCall:
-            result = endpoint.call(scheduler, threadId, message, deadline);
+        case ipcCall:
+            result = queue.call(scheduler, threadId, message, deadline);
             if (result == Result.wouldBlock)
                 ++calls;
             break;
-        case Syscall.ipcReceive:
-            result = endpoint.receive(scheduler, threadId, deadline);
+        case ipcReceive:
+            result = queue.receive(scheduler, threadId, deadline);
             if (result == Result.ok || result == Result.wouldBlock)
                 ++receives;
+            break;
+        case ipcReply:
+            result = Endpoint.reply(scheduler, threadId, argument, message);
             if (result == Result.ok)
-            {
-                completions[index].word = scheduler.threads[threadId].message.words[0];
-                completions[index].replyToken = scheduler.threads[threadId].replyToken;
-            }
+                ++replies;
             break;
         default:
-            result = Result.unsupported;
-            break;
+            return Result.unsupported;
         }
-        blocked[index] = result == Result.wouldBlock;
-        if (result != Result.ok && result != Result.wouldBlock)
-            setError(index, result);
+        if (result == Result.wouldBlock)
+            ipcOutput[index] = destination;
+        else if (result == Result.ok && operation == Syscall.ipcReceive)
+            result = finishIpc(index, destination);
+        return result;
+    }
+
+    private Result finishIpc(uint index, ulong destination) @nogc nothrow
+    {
+        auto thread = &scheduler.threads[index + 1];
+        if (destination)
+        {
+            auto result = memory[index].copyOut(destination,
+                    (cast(const(ubyte)*) &thread.message)[0 .. Message.sizeof]);
+            if (result != Result.ok)
+                return result;
+        }
+        completions[index].word = thread.message.words[0];
+        completions[index].replyToken = thread.replyToken;
+        return Result.ok;
     }
 
     void tick() @nogc nothrow
@@ -448,30 +970,65 @@ struct Execution
         else
             ticks += elapsed;
         endpoint.expire(scheduler, ticks);
+        if (storageIrqDeadline && storageIrqDeadline <= ticks)
+        {
+            storageIrqDeadline = 0;
+            setError(storageIrqOwner, Result.cancelled);
+            scheduler.threads[storageIrqOwner + 1].state = ThreadState.ready;
+        }
+        foreach (ref service; serviceEndpoints)
+            if (service.root)
+                service.queue.expire(scheduler, ticks);
+        foreach (uint handler, ref wait; faultWaits)
+            if (wait.deadline && wait.deadline <= ticks)
+                wakePager(handler, Completion(cast(ulong)-cast(long) Result.cancelled, 0, 0));
+        foreach (uint parent, ref wait; childWaits)
+            if (wait.deadline && wait.deadline <= ticks)
+            {
+                wait = FaultWait.init;
+                setError(parent, Result.cancelled);
+                scheduler.threads[parent + 1].state = ThreadState.ready;
+            }
     }
 
     void stop(uint index, int exitCode = 0) @nogc nothrow
     {
         stopTask(index, exitCode, true);
-        if (index < bootstrapTasks)
-            foreach (uint slot, ref child; children)
-                if (child.parent == index + 1)
-                    stopTask(slot + bootstrapTasks, -cast(int) Result.cancelled, false);
     }
 
     private void stopTask(uint index, int exitCode, bool active) @nogc nothrow
     {
         if (!alive(index))
             return;
+        if (onCpu[index])
+            userDispatch.quiesce(index, scheduler.threads[index + 1].lastCpu);
         endpoint.cancel(scheduler, index + 1);
+        foreach (ref service; serviceEndpoints)
+            if (service.root)
+                service.queue.cancel(scheduler, index + 1);
         scheduler.threads[index + 1].state = ThreadState.stopped;
         capabilities[index].clear(index < bootstrapTasks ? 0 : cast(uint) consoleCapability);
+        reapSnapshots(index);
+        reapEndpoints(index);
+        reapStorageIrq(index);
+        faultWaits[index] = FaultWait.init;
+        childWaits[index] = FaultWait.init;
         if (index >= bootstrapTasks)
-            children[index - bootstrapTasks].exitCode = exitCode;
-        if (memory[index].clear(active) != Result.ok)
+        {
+            auto child = &children[index - bootstrapTasks];
+            child.exitCode = exitCode;
+            child.faultAccess = 0;
+            uint handler = child.pager - 1;
+            if (faultWaits[handler].child == childHandle(index))
+                wakePager(handler, Completion(cast(ulong)-cast(long) Result.cancelled, 0, 0));
+        }
+        if (!onCpu[index] && memory[index].clear(active) != Result.ok)
             cleanupFailed = true;
         if (services !is null)
             services.closeOwner(index + 1);
+        foreach (uint slot, ref client; children)
+            if (client.parent && (client.pager == index + 1 || client.parent == index + 1))
+                stopTask(slot + bootstrapTasks, -cast(int) Result.cancelled, false);
     }
 
     void stopFault(uint index) @nogc nothrow
@@ -496,9 +1053,9 @@ struct Execution
     void reapInactive(uint active) @nogc nothrow
     {
         foreach (uint index, ref frames; backing)
-            if (index != active && scheduler.threads[index + 1].state == ThreadState.stopped)
+            if (index != active && !onCpu[index] && scheduler.threads[index + 1].state == ThreadState.stopped)
             {
-                if (frames.release(*resourceAllocator) != Result.ok)
+                if (memory[index].clear(false) != Result.ok || frames.release(*resourceAllocator) != Result.ok)
                 {
                     cleanupFailed = true;
                     continue;
@@ -507,8 +1064,16 @@ struct Execution
                 {
                     auto child = &children[index - bootstrapTasks];
                     child.contextReclaimed = true;
-                    if (!alive(child.parent - 1))
+                    uint parent = child.parent - 1;
+                    if (!alive(parent))
                         forgetChild(index);
+                    else if (childWaits[parent].child == childHandle(index))
+                    {
+                        childWaits[parent] = FaultWait.init;
+                        completions[parent].word = cast(ulong) cast(long) child.exitCode;
+                        forgetChild(index);
+                        scheduler.threads[parent + 1].state = ThreadState.ready;
+                    }
                 }
             }
     }
@@ -533,10 +1098,10 @@ struct Execution
     }
 
     /// Return the next task index, or uint.max if none is runnable.
-    uint next(uint previous) @nogc nothrow
+    uint next(uint previous, uint cpu) @nogc nothrow
     {
         scheduler.yield_(previous + 1);
-        uint threadId = scheduler.next();
+        uint threadId = scheduler.next(cpu);
         return threadId == 0 ? uint.max : threadId - 1;
     }
 
@@ -548,11 +1113,13 @@ struct Execution
         if (blocked[index])
         {
             auto thread = &scheduler.threads[index + 1];
-            completions[index].result = cast(ulong)-cast(long) thread.completion;
-            completions[index].word = thread.message.words[0];
-            completions[index].replyToken = thread.replyToken;
-            if (thread.completion == Result.cancelled)
+            auto result = thread.completion;
+            if (result == Result.ok)
+                result = finishIpc(index, ipcOutput[index]);
+            if (result == Result.cancelled)
                 ++timeouts;
+            completions[index].result = cast(ulong)-cast(long) result;
+            ipcOutput[index] = 0;
         }
         completion = completions[index];
         pending[index] = false;

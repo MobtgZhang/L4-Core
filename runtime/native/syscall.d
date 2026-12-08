@@ -13,12 +13,18 @@ struct Reply
     ulong token;
 }
 
-Reply invoke(Syscall operation, ulong first = 0, ulong second = 0,
+pragma(inline, false) Reply invoke(Syscall operation, ulong first = 0, ulong second = 0,
         ulong third = 0) @nogc nothrow
 {
     Reply reply;
     reply.result = native_invoke(operation, first, second, third, &reply.word, &reply.token);
     return reply;
+}
+
+pragma(inline, false) Reply invokeMessage(Syscall operation, ulong selector, ref Message message,
+        ulong timeout = 0) @nogc nothrow
+{
+    return invoke(operation, selector, cast(ulong) &message, timeout);
 }
 
 long write(scope const(char)[] message) @nogc nothrow
@@ -29,6 +35,16 @@ long write(scope const(char)[] message) @nogc nothrow
 long uname(ref UtsName identity) @nogc nothrow
 {
     return invoke(Syscall.uname, cast(ulong) &identity, UtsName.sizeof).result;
+}
+
+long waitIrq(ulong selector, ulong timeout = 0) @nogc nothrow
+{
+    return invoke(Syscall.irqWait, selector, timeout).result;
+}
+
+long rearmIrq(ulong selector) @nogc nothrow
+{
+    return invoke(Syscall.irqRearm, selector).result;
 }
 
 long reserve(ulong pages, uint flags = MemoryAccess.read | MemoryAccess.write) @nogc nothrow
@@ -56,6 +72,26 @@ Reply spawnProcess(ulong factory, scope const(char)[] path) @nogc nothrow
     return invoke(Syscall.processSpawn, factory, cast(ulong) path.ptr, path.length);
 }
 
+long cancelProcess(ulong child) @nogc nothrow
+{
+    return invoke(Syscall.processCancel, child).result;
+}
+
+Reply waitPageFault(ulong child, ulong timeout = 0) @nogc nothrow
+{
+    return invoke(Syscall.pagerWait, child, timeout);
+}
+
+long supplyPage(ulong child, ulong token, ulong sourcePage = 0) @nogc nothrow
+{
+    return invoke(Syscall.pagerSupply, child, token, sourcePage).result;
+}
+
+long rejectPageFault(ulong child, ulong token) @nogc nothrow
+{
+    return invoke(Syscall.pagerReject, child, token).result;
+}
+
 long read(ulong handle, ubyte[] buffer) @nogc nothrow
 {
     return invoke(Syscall.fileRead, handle, cast(ulong) buffer.ptr, buffer.length).result;
@@ -74,6 +110,16 @@ long close(ulong handle) @nogc nothrow
 long seek(ulong handle, ulong offset) @nogc nothrow
 {
     return invoke(Syscall.fileSeek, handle, offset).result;
+}
+
+long fileSize(ulong handle) @nogc nothrow
+{
+    return invoke(Syscall.fileSize, handle).result;
+}
+
+long seekEnd(ulong handle, long displacement = 0) @nogc nothrow
+{
+    return invoke(Syscall.fileSeekEnd, handle, cast(ulong) displacement).result;
 }
 
 long create(scope const(char)[] path, bool directory = false) @nogc nothrow

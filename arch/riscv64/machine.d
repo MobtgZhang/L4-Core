@@ -4,13 +4,15 @@ import abi.native;
 import kernel.task.execution;
 import kernel.task.image : bootstrapStackTop, loadUserImage;
 import kernel.task.backing : ContextFrames;
-import arch.platform : finishOnKernelStack;
-import arch.target : userBase = bootstrapUserBase;
-import kernel.task.idle : waitForRunnable;
+import arch.target : userBase = bootstrapUserBase, bootstrapRamCeiling;
+import kernel.task.dispatch : userDispatch, userEntryStacks, UserDispatch;
+import arch.riscv64.smp : bootstrap;
+import core.atomic : atomicStore;
 import kernel.task.services : systemServices;
 import kernel.memory.virtual_ : MapFlags;
 import arch.riscv64.memory : encodeUserPage, updateUserPage;
 import kernel.memory.physical;
+import kernel.memory.direct : attachRamTables, buildDirectMap;
 import kernel.memory.device;
 import kernel.main : panic;
 import drivers.uart.console;
@@ -22,6 +24,7 @@ extern (C) @nogc nothrow
     void riscv_install(ulong handler);
     void riscv_satp(ulong satp);
     void riscv_timer();
+    void riscv_ack_user_kick();
     void arch_test_exit(uint code);
 }
 struct Frame
@@ -33,15 +36,16 @@ struct Frame
 struct UserTask
 {
     ulong satp;
-    Frame* frame;
+    Frame frame;
     uint syscalls, ticks;
 }
 
 __gshared UserTask[Execution.taskLimit] tasks;
-__gshared uint current, preemptions;
+__gshared uint preemptions;
 __gshared bool isolationPassed;
 __gshared Execution execution;
 private __gshared ulong kernelRoot;
+private __gshared ulong ramRoot;
 // Sv48 uses four levels: PGD (47:39), PUD (38:30), PMD (29:21), PTE (20:12).
 // Non-leaf PTEs carry only V; leaf permissions include A/D because the
 // bootstrap path does not emulate access/dirty faults.
@@ -59,7 +63,7 @@ private enum ulong sv48Mode = 9UL << 60;
 private ulong page(ref PhysicalAllocator allocator, ref ContextFrames backing, ulong pages = 1)
 {
     ulong address;
-    backing.allocate(allocator, pages, 0xc0000000, address);
+    backing.allocate(allocator, pages, bootstrapRamCeiling, address);
     return address;
 }
 
@@ -86,7 +90,7 @@ private ulong makeAddressSpace(ref PhysicalAllocator allocator, ref ContextFrame
         for (ulong address = first; address < window.base + window.bytes; address += 4096)
         {
             ulong rootIndex = address >> 39;
-            if (rootIndex >= 512)
+            if (rootIndex >= 256)
                 panic("PCI aperture exceeds Sv48 address width");
             auto rootEntries = cast(ulong*) root;
             if (!rootEntries[rootIndex])
@@ -129,6 +133,7 @@ private ulong makeAddressSpace(ref PhysicalAllocator allocator, ref ContextFrame
             leafEntries[leafIndex] = ((address >> 12) << 10) | supervisorData;
         }
     }
+    attachRamTables(root, ramRoot);
     return sv48Mode | (root >> 12);
 }
 
@@ -137,22 +142,22 @@ private Result makeTask(ref PhysicalAllocator allocator, uint index)
     auto backing = &execution.backing[index];
     ulong leaf;
     auto rootSatp = makeAddressSpace(allocator, *backing, leaf);
-    auto stack = rootSatp ? page(allocator, *backing, 4) : 0;
-    if (!stack)
+    if (!rootSatp)
         return Result.exhausted;
     auto memory = &execution.memory[index];
-    memory.initialize(&allocator, &updateUserPage, rootSatp, leaf, userBase + 0x10000, 0xc0000000);
+    memory.initialize(&allocator, &updateUserPage, rootSatp, leaf, userBase + 0x10000, bootstrapRamCeiling);
     ulong entry;
     auto result = loadUserImage(allocator, *memory, &encodeUserPage, entry);
     if (result != Result.ok)
         return result;
-    auto frame = cast(Frame*)(stack + 16384 - Frame.sizeof);
+    tasks[index] = UserTask.init;
+    tasks[index].satp = rootSatp;
+    auto frame = &tasks[index].frame;
     *frame = Frame.init;
     frame.pc = entry;
     frame.status = 0x20; // SPIE; checked copies use supervisor physical aliases with SUM clear.
     frame.x[2] = userBase + bootstrapStackTop;
     frame.x[8] = index + 1;
-    tasks[index] = UserTask(rootSatp, frame, 0, 0);
     return Result.ok;
 }
 
@@ -160,6 +165,8 @@ void runUsers(ref PhysicalAllocator allocator, BootInfo* info)
 {
     if (execution.initialize(&systemServices, &makeTask) != Result.ok)
         panic("initial task policy");
+    if (buildDirectMap(allocator, info, ramRoot) != Result.ok)
+        panic("build supervisor direct RAM map");
     ContextFrames kernelBacking;
     ulong unusedLeaf;
     kernelRoot = makeAddressSpace(allocator, kernelBacking, unusedLeaf);
@@ -170,32 +177,56 @@ void runUsers(ref PhysicalAllocator allocator, BootInfo* info)
         panic("bootstrap user task creation");
     riscv_install(cast(ulong)&riscv_trap);
     riscv_timer();
+    userDispatch.initialize(execution, bootstrap.manager.count);
+    auto frame = entryFrame(0);
+    activate(0, 0, frame);
     line("PASS RISC-V Sv48 address spaces and U-mode trap vector prepared");
-    riscv_enter(tasks[0].frame, tasks[0].satp);
+    atomicStore(userDispatch.ready, true);
+    riscv_enter(frame, tasks[0].satp);
 }
 
-private Frame* schedule(Frame* saved)
+private Frame* entryFrame(uint cpu)
 {
-    execution.reapInactive(current);
-    tasks[current].frame = saved;
-    uint next = execution.next(current);
-    if (next == uint.max)
-        next = waitForRunnable(execution, current);
-    if (next == uint.max)
-    {
-        finishOnKernelStack();
-        panic("kernel finish returned");
-    }
-    current = next;
+    auto stack = userEntryStacks[cpu][];
+    auto top = cast(ulong*)(stack.ptr + stack.length - 16);
+    *top = cpu;
+    return cast(Frame*)(top) - 1;
+}
+
+private void activate(uint cpu, uint next, Frame* frame)
+{
+    userDispatch.claim(execution, cpu, next);
+    *frame = tasks[next].frame;
     Completion completion;
-    if (execution.resume(current, completion))
+    if (execution.resume(next, completion))
     {
-        tasks[current].frame.x[10] = completion.result;
-        tasks[current].frame.x[11] = completion.word;
-        tasks[current].frame.x[12] = completion.replyToken;
+        frame.x[10] = completion.result;
+        frame.x[11] = completion.word;
+        frame.x[12] = completion.replyToken;
     }
-    riscv_satp(tasks[current].satp);
-    return tasks[current].frame;
+}
+
+void runSecondaryUsers(uint cpu)
+{
+    riscv_install(cast(ulong)&riscv_trap);
+    riscv_timer();
+    riscv_satp(kernelRoot);
+    userDispatch.lock.lock();
+    uint next = cpu == 1 ? 1 : userDispatch.select(execution, cpu, UserDispatch.noTask);
+    auto frame = entryFrame(cpu);
+    activate(cpu, next, frame);
+    ulong root = tasks[next].satp;
+    userDispatch.lock.unlock();
+    riscv_enter(frame, root);
+    panic("secondary user entry returned");
+}
+
+private void schedule(uint cpu, uint previous, Frame* saved)
+{
+    tasks[previous].frame = *saved;
+    uint next = userDispatch.select(execution, cpu, previous);
+    activate(cpu, next, saved);
+    riscv_satp(tasks[next].satp);
 }
 
 extern (C) void kernel_users_finished()
@@ -210,7 +241,8 @@ extern (C) void kernel_users_finished()
         panic("user memory and file exit reclamation");
     line("PASS user anonymous memory and file handles reclaimed on exit");
     line("PASS user image and stack frames reclaimed on exit");
-    line("PASS task page tables and kernel stacks reclaimed on exit");
+    line("PASS task page tables reclaimed on exit");
+    userDispatch.report(bootstrap.manager.count);
     line("PASS capability-checked cross-address-space IPC call/reply and timeout");
     line("PASS U-mode syscalls from both address spaces");
     write("PASS timer preemption switches=");
@@ -220,36 +252,50 @@ extern (C) void kernel_users_finished()
     arch_test_exit(0x10);
 }
 
-extern (C) Frame* riscv_dispatch(Frame* frame, ulong cause, ulong address)
+extern (C) void riscv_kernel_trap(ulong cause, ulong address, ulong pc)
+{
+    write("supervisor exception cause=");
+    hex(cause);
+    write(" address=");
+    hex(address);
+    write(" pc=");
+    hex(pc);
+    write("\n");
+    panic("kernel supervisor exception");
+}
+
+extern (C) void riscv_dispatch(Frame* frame, ulong cause, ulong address, uint cpu)
 {
     if (frame.status & 0x100)
+        riscv_kernel_trap(cause, address, frame.pc);
+    riscv_satp(kernelRoot);
+    bool kicked = cause == (1UL << 63 | 1);
+    userDispatch.enterKernel(cpu, kicked);
+    userDispatch.lock.lock();
+    scope (exit) userDispatch.lock.unlock();
+    uint current = userDispatch.depart(execution, cpu);
+    scope (exit) schedule(cpu, current, frame);
+    if (kicked)
     {
-        write("supervisor exception cause=");
-        hex(cause);
-        write(" address=");
-        hex(address);
-        write(" pc=");
-        hex(frame.pc);
-        write("\n");
-        panic("kernel supervisor exception");
+        riscv_ack_user_kick();
+        return;
     }
     if (cause == (1UL << 63 | 5))
     {
         riscv_timer();
         ++tasks[current].ticks;
-        execution.tick();
         if (execution.hasPeer(current))
             ++preemptions;
-        return schedule(frame);
+        return;
     }
+    if (!execution.alive(current))
+        return;
     if (cause == 12 || cause == 13 || cause == 15)
     {
         uint access = cause == 12 ? MapFlags.execute : cause == 15 ? MapFlags.write : MapFlags.read;
         auto result = execution.handleUserFault(current, address, access);
-        if (result == Result.ok)
-            return frame;
-        if (result == Result.wouldBlock)
-            return schedule(frame);
+        if (result == Result.ok || result == Result.wouldBlock)
+            return;
         if (cause == 15 && address == 0x88000000 && current == 0)
         {
             isolationPassed = true;
@@ -258,7 +304,7 @@ extern (C) Frame* riscv_dispatch(Frame* frame, ulong cause, ulong address)
         else
             line("User task terminated: invalid memory access");
         execution.stopFault(current);
-        return schedule(frame);
+        return;
     }
     if (cause != 8)
     {
@@ -271,10 +317,9 @@ extern (C) Frame* riscv_dispatch(Frame* frame, ulong cause, ulong address)
             panic("unexpected supervisor interrupt");
         line("PASS user CPU exception contained to its task");
         execution.stopFault(current);
-        return schedule(frame);
+        return;
     }
     frame.pc += 4;
     ++tasks[current].syscalls;
-    execution.invoke(current, frame.x[17], frame.x[10], frame.x[11], frame.x[12]);
-    return schedule(frame);
+    execution.invoke(current, cpu, frame.x[17], frame.x[10], frame.x[11], frame.x[12]);
 }

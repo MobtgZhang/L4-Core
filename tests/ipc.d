@@ -86,7 +86,35 @@ uint ipcContracts(void function(const(char)[]) @nogc nothrow report) @nogc nothr
             "FAIL client cancellation invalidates server reply token");
 
     scheduler.threads[client].state = ThreadState.ready;
-    endpoint.sequence = uint.max;
+    Endpoint service;
+    service.channel = 2;
+    check(service.receive(scheduler, server, 40) == Result.wouldBlock,
+            "FAIL IPC service receiver setup");
+    check(endpoint.call(scheduler, client, request, 50) == Result.wouldBlock
+            && scheduler.threads[client].state == ThreadState.sending
+            && service.receiver == server,
+            "FAIL independent IPC queues crossed");
+    endpoint.close(scheduler);
+    check(scheduler.threads[client].completion == Result.cancelled && service.receiver == server,
+            "FAIL closing IPC endpoint affected another endpoint");
+    check(service.call(scheduler, client, request, 60) == Result.wouldBlock
+            && scheduler.threads[client].state == ThreadState.replying,
+            "FAIL service call rendezvous");
+    token = scheduler.threads[server].replyToken;
+    endpoint.close(scheduler);
+    check(scheduler.threads[server].replyToken == token && scheduler.threads[client].state == ThreadState.replying,
+            "FAIL unrelated endpoint invalidated reply token");
+    service.close(scheduler);
+    check(scheduler.threads[client].completion == Result.cancelled
+            && Endpoint.reply(scheduler, server, token, response) == Result.stale,
+            "FAIL service close did not cancel its accepted call");
+    check(endpoint.call(scheduler, client, request, 70) == Result.wouldBlock
+            && endpoint.receive(scheduler, server) == Result.ok
+            && scheduler.threads[server].replyToken != token,
+            "FAIL reply token reused across endpoints");
+    endpoint.close(scheduler);
+
+    scheduler.replySequence = uint.max;
     check(endpoint.call(scheduler, client, request) == Result.exhausted
             && scheduler.threads[client].state == ThreadState.ready,
             "FAIL exhausted reply namespace retires without mutating thread");

@@ -59,10 +59,10 @@ la_exception:
     csrrd $a1, 0x5
     csrrd $a2, 0x7
     bl la_dispatch
-    move $sp, $a0
     b la_restore
 .global la_switch
 la_switch:
+    dbar 0
     csrwr $a0, 0x19
     invtlb 0, $zero, $zero
     dbar 0
@@ -75,12 +75,16 @@ finish_on_stack:
     b arch_halt
 .global la_enter
 la_enter:
-    # a0=root, a1=frame. Firmware stack is no longer used after this point.
+    move $sp, $a0
+    b la_restore
+.global la_install
+la_install:
     csrwr $a0, 0x19
     csrwr $zero, 0x1a
     li.w $t0, 0x11
     csrwr $t0, 0x180
-    csrwr $zero, 0x181
+    li.d $t0, 0x9000000000000011
+    csrwr $t0, 0x181
     csrwr $zero, 0x182
     csrwr $zero, 0x183
     la.abs $t0, la_exception
@@ -94,14 +98,35 @@ la_enter:
     li.w $t0, 12
     csrwr $t0, 0x1e
     csrwr $t0, 0x8e
-    li.w $t0, (1<<11)
+    li.w $t0, 0x100c
+    li.w $t1, -1
+    iocsrwr.w $t1, $t0
+    li.w $t0, 0x1004
+    li.w $t1, 1
+    iocsrwr.w $t1, $t0
+    li.w $t0, ((1<<11)|(1<<12))
     csrwr $t0, 0x4
+    csrwr $zero, 2
     li.w $t0, 0xb0
     csrwr $t0, 0
     invtlb 0, $zero, $zero
     dbar 0
     ibar 0
-    move $sp, $a1
+    jr $ra
+.global la_user_kick
+la_user_kick:
+    slli.w $t0, $a0, 16
+    li.w $t1, 0x80000000
+    or $t0, $t0, $t1
+    li.w $t1, 0x1040
+    iocsrwr.w $t0, $t1
+    jr $ra
+.global la_ack_user_kick
+la_ack_user_kick:
+    li.w $t0, 0x100c
+    li.w $t1, 1
+    iocsrwr.w $t1, $t0
+    jr $ra
 la_restore:
     ld.d $t0, $sp, 256
     csrwr $t0, 0x6

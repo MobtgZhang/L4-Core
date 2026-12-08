@@ -20,6 +20,11 @@ def build_rootfs(output, arch):
     (tree/'boot').mkdir()
     shutil.copyfile(output/'user.elf', tree/'boot'/'init.elf')
     shutil.copyfile(output/'child.elf', tree/'boot'/'child.elf')
+    shutil.copyfile(output/'pager.elf', tree/'boot'/'pager.elf')
+    shutil.copyfile(output/'protection.elf', tree/'boot'/'protection.elf')
+    shutil.copyfile(output/'spinner.elf', tree/'boot'/'spinner.elf')
+    shutil.copyfile(output/'shared-frame.elf', tree/'boot'/'shared-frame.elf')
+    shutil.copyfile(output/'root-reader.elf', tree/'boot'/'root-reader.elf')
     (tree/'etc'/'motd').write_text('D-L4 persistent EXT4 root filesystem\n')
     (tree/'etc'/'fstab').write_text('# Reference platform: second VirtIO disk\n'
                                   '/dev/vdb1 / ext4 ro 0 1\n')

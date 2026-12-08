@@ -34,8 +34,11 @@ load_tables:
     ltr %ax
     // Enable write protection and NX.
     mov %cr0, %rax
-    or $0x10000, %rax
+    or $0x10008, %rax
     mov %rax, %cr0
+    mov %cr4, %rax
+    and $~0x10080, %rax
+    mov %rax, %cr4
     mov $0xc0000080, %ecx
     rdmsr
     or $0x800, %eax
@@ -83,8 +86,25 @@ context_restore:
 .global isr_timer
 isr_timer:
     save
-    mov %rsp, %rdi
     mov $32, %esi
+    jmp dispatch_interrupt
+.global isr_storage_irq
+isr_storage_irq:
+    save
+    mov $0x51, %esi
+    jmp dispatch_interrupt
+.global x86_idle_irq_window
+x86_idle_irq_window:
+    sti
+    pause
+    cli
+    ret
+.global isr_user_kick
+isr_user_kick:
+    save
+    mov $0xf0, %esi
+dispatch_interrupt:
+    mov %rsp, %rdi
     and $-16, %rsp
     call interrupt_dispatch
     mov %rax, %rsp
@@ -296,6 +316,9 @@ exception_entries:
     .quad exception_31
 .text
 .global isr_fatal
+.global isr_spurious
+isr_spurious:
+    iretq
 isr_fatal:
     cli
     mov %rsp, %rdi
@@ -312,12 +335,47 @@ cpu_id:
     mov %ebx, %eax
     pop %rbx
     ret
+.global has_x2apic
+has_x2apic:
+    push %rbx
+    mov $1, %eax
+    cpuid
+    bt $21, %ecx
+    setc %al
+    movzbl %al, %eax
+    pop %rbx
+    ret
+.global x86_has_1g_pages
+x86_has_1g_pages:
+    push %rbx
+    mov $0x80000000, %eax
+    cpuid
+    cmp $0x80000001, %eax
+    jb 1f
+    mov $0x80000001, %eax
+    cpuid
+    bt $26, %edx
+    setc %al
+    jmp 2f
+1:  xor %eax, %eax
+2:  pop %rbx
+    ret
 .global read_msr
 read_msr:
     mov %edi, %ecx
     rdmsr
     shl $32, %rdx
     or %rdx, %rax
+    ret
+.global write_msr
+write_msr:
+    mov %edi, %ecx
+    mov %esi, %eax
+    mov %rsi, %rdx
+    shr $32, %rdx
+    mfence
+    lfence
+    wrmsr
     ret
 .global read_cr3
 read_cr3:

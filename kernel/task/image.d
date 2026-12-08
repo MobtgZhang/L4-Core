@@ -1,4 +1,5 @@
 module kernel.task.image;
+import kernel.memory.direct : ramAddress;
 
 import abi.native : Result;
 import arch.target : bootstrapUserBase;
@@ -7,9 +8,10 @@ import kernel.memory.physical : PhysicalAllocator;
 import kernel.memory.space : UserMemory, EncodeUserPage, initialMappingLimit;
 import kernel.memory.virtual_ : Mapping, MapFlags;
 
-enum bootstrapImageBytes = 0x7000;
-enum bootstrapStackOffset = 0x8000;
-enum bootstrapStackTop = 0x9000;
+enum bootstrapImageBytes = 0xa000;
+enum bootstrapStackOffset = bootstrapImageBytes + 4096;
+enum bootstrapStackPages = 4;
+enum bootstrapStackTop = bootstrapStackOffset + 4096 * bootstrapStackPages;
 
 align(8) private __gshared ubyte[64 * 1024] staged;
 private __gshared ElfPlan stagedPlan;
@@ -81,19 +83,19 @@ Result loadUserImage(ref PhysicalAllocator allocator, ref UserMemory memory,
         if (segment.flags & 1)
             flags |= MapFlags.execute;
         mappings[count++] = Mapping(segment.virtual_, physical, pages, flags);
-        auto target = (cast(ubyte*) physical)[0 .. pages * 4096];
+        auto target = (cast(ubyte*) ramAddress(physical))[0 .. pages * 4096];
         target[0 .. segment.fileSize] = staged[segment.offset .. segment.offset + segment.fileSize];
         target[segment.fileSize .. $] = 0;
         if (sync !is null && (flags & MapFlags.execute))
-            sync(physical, target.length);
+            sync(cast(ulong) target.ptr, target.length);
     }
 
     ulong stack;
-    auto result = memory.allocateFrameRange(1, stack);
+    auto result = memory.allocateFrameRange(bootstrapStackPages, stack);
     if (result != Result.ok)
         return result;
-    (cast(ubyte*) stack)[0 .. 4096] = 0;
-    mappings[count++] = Mapping(bootstrapUserBase + bootstrapStackOffset, stack, 1,
+    (cast(ubyte*) ramAddress(stack))[0 .. 4096 * bootstrapStackPages] = 0;
+    mappings[count++] = Mapping(bootstrapUserBase + bootstrapStackOffset, stack, bootstrapStackPages,
         MapFlags.read | MapFlags.write);
     result = memory.installInitial(mappings[0 .. count], encode);
     if (result != Result.ok)

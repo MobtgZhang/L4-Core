@@ -26,6 +26,14 @@ struct SmpManager
 {
     Cpu[64] cpus;
     uint count;
+    uint logicalId(ulong hardwareId) const @nogc nothrow
+    {
+        foreach (uint index; 0 .. count)
+            if (cpus[index].hardwareId == hardwareId)
+                return index;
+        return uint.max;
+    }
+
     Result discover(ulong id, bool boot = false) @nogc nothrow
     {
         for (uint i; i < count; ++i)

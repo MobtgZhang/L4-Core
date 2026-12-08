@@ -4,6 +4,7 @@ import abi.native;
 import kernel.memory.physical;
 import kernel.smp.manager;
 import kernel.smp.work : workers;
+import arch.target : bootstrapRamCeiling;
 import arch.firmware.topology;
 import drivers.uart.console;
 import kernel.main : panic;
@@ -57,7 +58,7 @@ struct Bootstrap
         for (uint i = 1; i < manager.count; ++i)
         {
             ulong stack;
-            if (allocator.allocate(4, stack) != Result.ok)
+            if (allocator.allocate(4, stack, 4096, bootstrapRamCeiling) != Result.ok)
                 panic("SMP stack allocation");
             contexts[i] = ApContext(stack + 16384, i);
             atomicStore(completed, 0U);

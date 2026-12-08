@@ -3,8 +3,6 @@ module arch.loongarch64.memory;
 import kernel.memory.virtual_ : MapFlags;
 import core.volatile : volatileStore;
 
-extern (C) void la_switch(ulong root) @nogc nothrow;
-
 ulong encodeUserPage(ulong physical, uint flags) @nogc nothrow
 {
     ulong descriptor;
@@ -22,5 +20,4 @@ ulong encodeUserPage(ulong physical, uint flags) @nogc nothrow
 void updateUserPage(ulong root, ulong leaf, ulong index, ulong physical, uint flags) @nogc nothrow
 {
     volatileStore(cast(ulong*) leaf + index, encodeUserPage(physical, flags));
-    la_switch(root);
 }
